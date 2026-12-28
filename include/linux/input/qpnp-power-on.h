@@ -9,6 +9,7 @@
 
 #include <dt-bindings/input/qcom,qpnp-power-on.h>
 #include <linux/errno.h>
+#include <linux/types.h>
 
 /**
  * enum pon_trigger_source: List of PON trigger sources
@@ -58,6 +59,31 @@ enum pon_restart_reason {
 	PON_RESTART_REASON_NORMAL		= 0x20,
 };
 
+/*
+ * Persistent "what happened just before this reset" markers, kept in the
+ * PMIC XVDD reboot-spare register.  The panic path cannot write its log to
+ * flash on this device (mtd0 is block2mtd, no panic_write), so a panic or
+ * an orderly kernel restart leaves no trace in the mtdoops record; a bit
+ * in the spare register survives the reset instead.
+ */
+#define QPNP_PON_RB_MARK_PANIC		0x1
+#define QPNP_PON_RB_MARK_RESTART	0x2
+/*
+ * set while the watchdog thread is inside ping_other_cpus(); it is never
+ * cleared, so after a reset it means "the machine died during a watchdog
+ * ipi ping" (i.e. at least one cpu had stopped answering)
+ */
+#define QPNP_PON_RB_MARK_PING		0x4
+/* apps watchdog barked (bite is on its way, the freeze was long enough) */
+#define QPNP_PON_RB_MARK_WATCHDOG	0x8
+/*
+ * bits 4..7: the cpu that had taken the watchdog pet ping and never
+ * finished it, stored as cpu + 1; 0 means "no cpu known".
+ */
+#define QPNP_PON_RB_MARK_CPU_SHIFT	4
+#define QPNP_PON_RB_MARK_CPU_MASK	(0xf << QPNP_PON_RB_MARK_CPU_SHIFT)
+#define QPNP_PON_RB_MARK_ALL		0xff
+
 #ifdef CONFIG_INPUT_QPNP_POWER_ON
 int qpnp_pon_system_pwr_off(enum pon_power_off_type type);
 int qpnp_pon_is_warm_reset(void);
@@ -68,6 +94,13 @@ bool qpnp_pon_check_hard_reset_stored(void);
 int qpnp_pon_modem_pwr_off(enum pon_power_off_type type);
 int qpnp_pon_is_lpk(void);
 int qpnp_pon_is_ps_hold_reset(void);
+void qpnp_pon_reset_marker(unsigned long bit);
+void qpnp_pon_reset_marker_bits(u8 mask, u8 val);
+/*
+ * Debug breadcrumb: store the last reached state of a subsystem in the
+ * reboot-spare register of a secondary PMIC (survives a hard reset).
+ */
+void qpnp_pon_breadcrumb(u8 val);
 
 #else
 
@@ -115,6 +148,18 @@ static inline int qpnp_pon_is_lpk(void)
 static inline int qpnp_pon_is_ps_hold_reset(void)
 {
 	return -ENODEV;
+}
+
+static inline void qpnp_pon_reset_marker(unsigned long bit)
+{
+}
+
+static inline void qpnp_pon_reset_marker_bits(u8 mask, u8 val)
+{
+}
+
+static inline void qpnp_pon_breadcrumb(u8 val)
+{
 }
 
 #endif

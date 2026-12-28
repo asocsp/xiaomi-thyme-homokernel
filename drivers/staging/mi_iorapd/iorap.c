@@ -37,8 +37,8 @@
  * Bookkeeping is bounded like the vendor does it: page bitmaps share a hard
  * budget (5 MB, scaled to 1/2048 of RAM and clamped to 2..5 MB) and a file
  * whose bitmap would not fit is simply skipped, so a 8 GB unit cannot end up
- * holding the same metadata as a 12 GB one.  Bitmaps are freed on every
- * re-snapshot, on app eviction and on module exit.
+ * holding the same metadata as a 12 GB one.  Reuse equal-sized bitmaps on a new
+ * snapshot and free them on file replacement, eviction or module exit.
  */
 
 #define pr_fmt(fmt) "mi_iorapd: " fmt
@@ -163,6 +163,8 @@ struct lb_app {
 	int pid;
 	unsigned int nr_files;
 	unsigned long last_preread;
+	char cached_dir[LB_PATH_MAX];
+	bool found_apk;
 };
 
 static DEFINE_MUTEX(lb_lock);
@@ -174,6 +176,8 @@ static atomic_t lb_size_calls = ATOMIC_INIT(0);
 static atomic_t lb_info_calls = ATOMIC_INIT(0);
 static atomic_t lb_entries_sent = ATOMIC_INIT(0);
 static atomic_t lb_collect_calls = ATOMIC_INIT(0);
+static atomic_t lb_dir_hits = ATOMIC_INIT(0);
+static atomic_t lb_dir_walks = ATOMIC_INIT(0);
 static atomic_t lb_size_miss = ATOMIC_INIT(0);
 static atomic_t lb_info_miss = ATOMIC_INIT(0);
 static atomic_t lb_ioctl_calls = ATOMIC_INIT(0);
@@ -225,8 +229,16 @@ static int lb_actor(struct dir_context *ctx, const char *name, int namelen,
 		    loff_t off, u64 ino, unsigned int d_type)
 {
 	struct lb_iter *it = container_of(ctx, struct lb_iter, ctx);
+	char entry[NAME_MAX + 1];
 
-	return it->dc->actor(it->dc, name, d_type);
+	/* Filesystem actors supply a length, not necessarily a trailing NUL. */
+	if (namelen <= 0 || namelen > NAME_MAX ||
+	    (name[0] == '.' && (namelen == 1 ||
+				(namelen == 2 && name[1] == '.'))))
+		return 0;
+	memcpy(entry, name, namelen);
+	entry[namelen] = '\0';
+	return it->dc->actor(it->dc, entry, d_type);
 }
 
 static int lb_list_dir(struct lb_dir_ctx *dc)
@@ -275,8 +287,10 @@ static int lb_actor_add(struct lb_dir_ctx *c, const char *name, unsigned int typ
 		return 0;
 	if (!lb_wanted(c->kind, name))
 		return 0;
-	snprintf(path, sizeof(path), "%s/%s", c->dir, name);
-	lb_add_file(c->app, path);
+	if (snprintf(path, sizeof(path), "%s/%s", c->dir, name) >= sizeof(path))
+		return 0;
+	if (lb_add_file(c->app, path) > 0 && c->kind == LB_K_APK)
+		c->app->found_apk = true;
 	return 0;
 }
 
@@ -285,17 +299,34 @@ static void lb_scan_arch(struct lb_app *app, const char *parent,
 			 const char *sub)
 {
 	struct lb_dir_ctx dc;
-	char dir[LB_PATHBUF];
 
-	snprintf(dir, sizeof(dir), "%s/%s/arm64", parent, sub);
+	if (snprintf(dc.dir, sizeof(dc.dir), "%s/%s/arm64", parent, sub) >=
+	    sizeof(dc.dir))
+		return;
 	dc.actor = lb_actor_add;
 	dc.kind = LB_K_ANY;
 	dc.app = app;
-	strscpy(dc.dir, dir, LB_PATHBUF);
 	lb_list_dir(&dc);
 }
 
-/* <pkg>-<suffix> directory */
+/* Recheck the APK and both ABI subdirectories on every cache hit. */
+static bool lb_scan_dir(struct lb_app *app, const char *dir)
+{
+	struct lb_dir_ctx dc;
+
+	app->found_apk = false;
+	dc.actor = lb_actor_add;
+	dc.kind = LB_K_APK;
+	dc.app = app;
+	strscpy(dc.dir, dir, sizeof(dc.dir));
+	lb_list_dir(&dc);
+	if (!app->found_apk)
+		return false;
+	lb_scan_arch(app, dir, "oat");
+	lb_scan_arch(app, dir, "lib");
+	return true;
+}
+
 static int lb_actor_pkg(struct lb_dir_ctx *c, const char *name, unsigned int type)
 {
 	char dir[LB_PATHBUF];
@@ -313,23 +344,12 @@ static int lb_actor_pkg(struct lb_dir_ctx *c, const char *name, unsigned int typ
 	if (plen != strlen(c->app->pkg) || strncmp(name, c->app->pkg, plen))
 		return 0;
 
-	snprintf(dir, sizeof(dir), "%s/%s", c->dir, name);
-
-	/* base.apk / split_config.*.apk live directly here */
-	{
-		struct lb_dir_ctx dc;
-
-		dc.actor = lb_actor_add;
-		dc.kind = LB_K_APK;
-		dc.app = c->app;
-		strscpy(dc.dir, dir, LB_PATHBUF);
-		lb_list_dir(&dc);
-	}
-
-	/* compiled code and libraries */
-	lb_scan_arch(c->app, dir, "oat");
-	lb_scan_arch(c->app, dir, "lib");
-	return 0;
+	if (snprintf(dir, sizeof(dir), "%s/%s", c->dir, name) >= sizeof(dir))
+		return 0;
+	if (!lb_scan_dir(c->app, dir))
+		return 0;
+	strscpy(c->app->cached_dir, dir, sizeof(c->app->cached_dir));
+	return -EALREADY; /* stop this directory walk */
 }
 
 /* /data/app/~~<hash>==/ */
@@ -342,9 +362,11 @@ static int lb_actor_hash(struct lb_dir_ctx *c, const char *name, unsigned int ty
 
 	dc.actor = lb_actor_pkg;
 	dc.app = c->app;
-	snprintf(dc.dir, sizeof(dc.dir), "%s/%s", c->dir, name);
+	if (snprintf(dc.dir, sizeof(dc.dir), "%s/%s", c->dir, name) >=
+	    sizeof(dc.dir))
+		return 0;
 	lb_list_dir(&dc);
-	return 0;
+	return c->app->found_apk ? -EALREADY : 0;
 }
 
 static int lb_add_file(struct lb_app *app, const char *path)
@@ -355,7 +377,7 @@ static int lb_add_file(struct lb_app *app, const char *path)
 	loff_t pages;
 	int ret;
 
-	if (!app || app->nr_files >= LB_MAX_FILES)
+	if (!app)
 		return 0;
 	if (strlen(path) >= LB_PATH_MAX)
 		return 0;
@@ -380,15 +402,18 @@ static int lb_add_file(struct lb_app *app, const char *path)
 		if (strcmp(e->path, path))
 			continue;
 		e->seen = true;
-		if (e->nr_pages != pages || e->ino != st.ino) {
+		if (e->nr_pages != pages || e->ino != st.ino ||
+		    !timespec64_equal(&e->mtime, &st.mtime)) {
 			lb_bitmap_free(e);
 			e->mtime = st.mtime;
 			e->ino = st.ino;
 			e->nr_pages = pages;
 		}
-		return 0;
+		return 1;
 	}
 
+	if (app->nr_files >= LB_MAX_FILES)
+		return 0;
 	e = kzalloc(sizeof(*e), GFP_KERNEL);
 	if (!e)
 		return -ENOMEM;
@@ -401,7 +426,7 @@ static int lb_add_file(struct lb_app *app, const char *path)
 
 	list_add_tail(&e->list, &app->files);
 	app->nr_files++;
-	return 0;
+	return 1;
 }
 
 static void lb_bitmap_free(struct lb_file *f)
@@ -520,15 +545,27 @@ static void lb_scan_package(struct lb_app *app)
 	list_for_each_entry(f, &app->files, list)
 		f->seen = false;
 
+	/* Reuse only a validated path, never a pinned file or directory. */
+	if (app->cached_dir[0]) {
+		if (lb_scan_dir(app, app->cached_dir)) {
+			atomic_inc(&lb_dir_hits);
+			goto prune;
+		}
+		/* Package removed or relocated, including a full 96-file list. */
+		app->cached_dir[0] = '\0';
+		lb_app_free_files(app);
+	}
+	app->found_apk = false;
+	atomic_inc(&lb_dir_walks);
 	for (i = 0; i < (int)ARRAY_SIZE(roots); i++) {
 		dc.actor = lb_actor_hash;
 		dc.app = app;
 		strscpy(dc.dir, roots[i], LB_PATHBUF);
 		lb_list_dir(&dc);
-		if (app->nr_files)
+		if (app->found_apk)
 			break;
 	}
-
+prune:
 	/* drop entries whose file disappeared, keeping the rest's bitmaps */
 	list_for_each_entry_safe(f, tmp, &app->files, list) {
 		if (f->seen)
@@ -575,15 +612,14 @@ static void lb_fill_info(struct lb_app *app, struct lb_app_preread_info *info)
 			break;
 
 		pf = (struct lb_file_seq_info *)((char *)info + off);
-		memset(pf, 0, bytes);
+		memset(pf, 0, sizeof(*pf));
 		pf->mtime = f->mtime;
 		pf->ino = f->ino;
 		pf->nr_pages = f->nr_pages;
 		strscpy(pf->path, f->path, LB_PATH_MAX);
 		pf->bitmap_longs = f->bitmap_longs;
 		if (f->bitmap_longs)
-			memset(pf->bitmaps, 0xff,
-			       (size_t)f->bitmap_longs * sizeof(unsigned long));
+			bitmap_copy_clear_tail(pf->bitmaps, f->bitmap, f->nr_pages);
 
 		info->file_sequential.file_num++;
 		off += bytes;
@@ -600,10 +636,7 @@ static void lb_fill_info(struct lb_app *app, struct lb_app_preread_info *info)
  */
 #define LB_FADV_WILLNEED	3
 
-/* per-file and per-call caps: the vendor only prereads the pages that were
- * resident, we cannot tell which those were, so advise the file head instead
- * of dumping a whole 600 MB apk into the page cache.
- */
+/* Repeated launch hints for the same app share a cooldown. */
 static unsigned int lb_min_interval_ms = 3000;
 static unsigned int lb_bitmap_cap_kb;	/* 0 = derive from total RAM */
 
@@ -621,36 +654,59 @@ static void lb_snapshot_file(struct lb_file *f)
 	unsigned int longs;
 	size_t bytes;
 
-	if (f->nr_pages <= 0)
+	if (f->nr_pages <= 0 || f->nr_pages > UINT_MAX)
 		return;
 
 	longs = DIV_ROUND_UP(f->nr_pages, BITS_PER_LONG);
 	bytes = (size_t)longs * sizeof(unsigned long);
+	if (bytes > lb_bitmap_cap)
+		return;
 
 	fp = filp_open(f->path, O_RDONLY, 0);
 	if (IS_ERR(fp))
 		return;
 
-	lb_bitmap_free(f);
-	if (atomic_long_read(&lb_bitmap_bytes) + bytes > lb_bitmap_cap)
+	if (file_inode(fp)->i_ino != f->ino ||
+	    !timespec64_equal(&file_inode(fp)->i_mtime, &f->mtime)) {
+		lb_bitmap_free(f);
 		goto out;
+	}
 
-	bm = kzalloc(bytes, GFP_KERNEL);
-	if (!bm)
-		goto out;
+	/* lb_lock serializes snapshots, readers and bitmap replacement. */
+	if (f->bitmap && f->bitmap_longs == longs) {
+		bm = f->bitmap;
+		memset(bm, 0, bytes);
+	} else {
+		lb_bitmap_free(f);
+		if (atomic_long_read(&lb_bitmap_bytes) + bytes > lb_bitmap_cap)
+			goto out;
+		bm = kzalloc(bytes, GFP_KERNEL);
+		if (!bm)
+			goto out;
+		f->bitmap = bm;
+		f->bitmap_longs = longs;
+		atomic_long_add((long)bytes, &lb_bitmap_bytes);
+	}
 
 	mapping = fp->f_mapping;
 	rcu_read_lock();
 	radix_tree_for_each_slot(slot, &mapping->i_pages, &iter, 0) {
+		void *entry;
+
 		if (iter.index >= f->nr_pages)
 			break;
+		entry = radix_tree_deref_slot(slot);
+		if (!entry)
+			continue;
+		if (radix_tree_exception(entry)) {
+			if (radix_tree_deref_retry(entry))
+				slot = radix_tree_iter_retry(&iter);
+			continue;
+		}
 		__set_bit(iter.index, bm);
 	}
 	rcu_read_unlock();
 
-	f->bitmap = bm;
-	f->bitmap_longs = longs;
-	atomic_long_add((long)bytes, &lb_bitmap_bytes);
 out:
 	fput(fp);
 }
@@ -673,79 +729,73 @@ static void lb_snapshot_app(struct lb_app *app)
 
 	atomic_inc(&lb_snapshot_calls);
 	atomic_add((int)pages, &lb_snapshot_pages);
-	pr_info("snapshot: pkg=%s files=%u bitmaps=%u pages=%lu mem=%ldKB\n",
-		app->pkg, files, bitmaps, pages,
-		atomic_long_read(&lb_bitmap_bytes) >> 10);
+	pr_debug("snapshot: pkg=%s files=%u bitmaps=%u pages=%lu mem=%ldKB\n",
+		 app->pkg, files, bitmaps, pages,
+		 atomic_long_read(&lb_bitmap_bytes) >> 10);
 }
 
 /*
  * Advise only the pages that were resident when the snapshot was taken.
- * Gaps smaller than LB_RANGE_GAP pages are bridged and a run is split at
+ * Gaps of up to LB_RANGE_GAP pages are bridged and a run is split at
  * LB_RANGE_MAX pages, mirroring the vendor defaults g_max_gap_range = 4
  * and g_max_merge_range = 128.
  */
 #define LB_RANGE_GAP	4
 #define LB_RANGE_MAX	128
 
+/* Keep speculative I/O bounded even for a fully cached large APK. */
+#define LB_PREREAD_MAX_PAGES ((16UL * 1024 * 1024) / PAGE_SIZE)
+
+static unsigned long lb_range_end(const unsigned long *bm, unsigned long nr,
+				  unsigned long start)
+{
+	unsigned long end, next;
+	unsigned long limit = min(nr, start + LB_RANGE_MAX);
+
+	for (;;) {
+		end = find_next_zero_bit(bm, limit, start);
+		if (end == limit)
+			return end;
+		next = find_next_bit(bm, limit, end);
+		if (next == limit || next - end > LB_RANGE_GAP)
+			return end;
+		start = next;
+	}
+}
+
 static void lb_preread_file(struct lb_file *f, struct lb_preread_acc *acc)
 {
+	unsigned long nr = f->nr_pages, start, end, budget;
 	struct file *fp;
-	unsigned long i, start = 0;
-	bool in_run = false;
 
-	if (!f->bitmap)
+	if (!f->bitmap || acc->pages >= LB_PREREAD_MAX_PAGES)
 		return;
-
+	start = find_first_bit(f->bitmap, nr);
+	if (start >= nr)
+		return;
 	fp = filp_open(f->path, O_RDONLY, 0);
 	if (IS_ERR(fp))
 		return;
+	if (file_inode(fp)->i_ino != f->ino ||
+	    !timespec64_equal(&file_inode(fp)->i_mtime, &f->mtime))
+		goto out;
 
-	for (i = 0; i <= (unsigned long)f->nr_pages; i++) {
-		bool set = (i < (unsigned long)f->nr_pages) &&
-			   test_bit(i, f->bitmap);
-
-		if (set && !in_run) {
-			start = i;
-			in_run = true;
-			continue;
-		}
-		if (in_run && !set) {
-			/* look ahead: bridge a short gap */
-			unsigned long j = i;
-			bool bridged = false;
-
-			while (j + 1 < (unsigned long)f->nr_pages &&
-			       j - i < LB_RANGE_GAP) {
-				j++;
-				if (test_bit(j, f->bitmap)) {
-					bridged = true;
-					break;
-				}
-			}
-			if (bridged) {
-				i = j - 1;
-				continue;
-			}
-
-			{
-				unsigned long end = i;
-				loff_t off, len;
-
-				if (end - start > LB_RANGE_MAX)
-					end = start + LB_RANGE_MAX;
-				off = (loff_t)start * PAGE_SIZE;
-				len = (loff_t)(end - start) * PAGE_SIZE;
-				vfs_fadvise(fp, off, len, LB_FADV_WILLNEED);
-				acc->pages += end - start;
-			}
-			in_run = false;
-			if (i >= (unsigned long)f->nr_pages)
-				break;
-		}
+	/* Reserve room for other code and libraries after a large APK. */
+	budget = min(LB_PREREAD_MAX_PAGES - acc->pages,
+		     LB_PREREAD_MAX_PAGES / 4);
+	while (start < nr && budget) {
+		end = min(lb_range_end(f->bitmap, nr, start), start + budget);
+		budget -= end - start;
+		if (vfs_fadvise(fp, (loff_t)start * PAGE_SIZE,
+				(loff_t)(end - start) * PAGE_SIZE, LB_FADV_WILLNEED))
+			break;
+		acc->pages += end - start;
+		start = find_next_bit(f->bitmap, nr, end);
+		cond_resched();
 	}
-
-	fput(fp);
 	acc->files++;
+out:
+	fput(fp);
 }
 
 static void lb_preread_app(struct lb_app *app)
@@ -753,7 +803,7 @@ static void lb_preread_app(struct lb_app *app)
 	struct lb_file *f;
 	struct lb_preread_acc acc = { 0, 0 };
 
-	if (lb_min_interval_ms &&
+	if (app->last_preread && lb_min_interval_ms &&
 	    time_before(jiffies, app->last_preread +
 				msecs_to_jiffies(lb_min_interval_ms))) {
 		atomic_inc(&lb_preread_skipped);
@@ -766,8 +816,8 @@ static void lb_preread_app(struct lb_app *app)
 
 	atomic_add(acc.files, &lb_preread_files);
 	atomic_add((int)acc.pages, &lb_preread_bytes);
-	pr_info("preread: pkg=%s files=%u pages=%lu\n",
-		app->pkg, acc.files, acc.pages);
+	pr_debug("preread: pkg=%s files=%u pages=%lu\n",
+		 app->pkg, acc.files, acc.pages);
 }
 
 /* ------------------------------------------------------------------ */
@@ -806,8 +856,8 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			}
 			lb_scan_package(app);
 			atomic_inc(&lb_collect_calls);
-			pr_info("collect: uid=%u pid=%d pkg=%s files=%u\n",
-				owner.uid, owner.pid, app->pkg, app->nr_files);
+			pr_debug("collect: uid=%u pid=%d pkg=%s files=%u\n",
+				 owner.uid, owner.pid, app->pkg, app->nr_files);
 		}
 		mutex_unlock(&lb_lock);
 		return 0;
@@ -877,7 +927,7 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			sz.info_size = need;
 			atomic_inc(&lb_size_calls);
 			if (atomic_read(&lb_size_calls) <= 5)
-				pr_info("size: pkg=%s need=%zu\n", app->pkg, need);
+				pr_debug("size: pkg=%s need=%zu\n", app->pkg, need);
 		}
 		mutex_unlock(&lb_lock);
 
@@ -889,10 +939,10 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (get_user(buf_size,
 			     (unsigned long __user *)(arg + LB_BUF_SIZE_OFF)))
 			return -EFAULT;
-		if (!buf_size || buf_size > LB_MAX_BUF)
+		if (buf_size < sizeof(*info) || buf_size > LB_MAX_BUF)
 			return -EINVAL;
 
-		info = vmalloc(buf_size);
+		info = vzalloc(buf_size);
 		if (!info)
 			return -ENOMEM;
 
@@ -923,8 +973,8 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			atomic_add(info->file_sequential.file_num,
 				   &lb_entries_sent);
 			if (atomic_read(&lb_info_calls) <= 5)
-				pr_info("info: pkg=%s files=%u\n", app->pkg,
-					info->file_sequential.file_num);
+				pr_debug("info: pkg=%s files=%u\n", app->pkg,
+					 info->file_sequential.file_num);
 			need = lb_total_size(app);
 		}
 		mutex_unlock(&lb_lock);
@@ -1033,6 +1083,8 @@ static int lb_collect_show(struct seq_file *m, void *v)
 		   atomic_read(&lb_snapshot_pages),
 		   atomic_long_read(&lb_bitmap_bytes) >> 10, lb_bitmap_cap >> 10);
 	seq_printf(m, "caps: interval=%ums\n", lb_min_interval_ms);
+	seq_printf(m, "package_dirs: hits=%d walks=%d\n",
+		   atomic_read(&lb_dir_hits), atomic_read(&lb_dir_walks));
 	if (list_empty(&lb_apps)) {
 		seq_puts(m, "file sequential collect app is empty\n");
 	} else {

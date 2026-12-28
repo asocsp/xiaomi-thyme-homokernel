@@ -618,6 +618,8 @@ static int ramoops_init_przs(const char *name,
 			kfree(prz_ar);
 			goto fail;
 		}
+		pr_info("zone %s[%d] keeps %zu byte(s) from the previous boot\n",
+			name, i, persistent_ram_old_size(prz_ar[i]));
 		*paddr += zone_sz;
 	}
 
@@ -653,6 +655,14 @@ static int ramoops_init_prz(const char *name,
 			name, sz, (unsigned long long)*paddr, err);
 		return err;
 	}
+
+	/*
+	 * Report what the previous boot left in this zone.  If a hard reset
+	 * wiped the DRAM there will be nothing here and the answer is "0",
+	 * which tells us the snapshot path cannot work on this device.
+	 */
+	pr_info("zone %s keeps %zu byte(s) from the previous boot\n",
+		name, persistent_ram_old_size(*prz));
 
 	persistent_ram_zap(*prz);
 
@@ -990,8 +1000,15 @@ static int __init ramoops_memreserve(char *p)
 	size = memparse(p, &p) & PAGE_MASK;
 	ramoops_data.mem_size = size;
 	ramoops_data.mem_address = 0xB0000000;
-	ramoops_data.console_size = size / 2;
-	ramoops_data.pmsg_size = size / 2;
+	/*
+	 * Split the reservation so a panic/oops zone exists too.  Giving
+	 * console_size + pmsg_size the whole reservation left dump_mem_sz at
+	 * zero, so record_size stayed 0, the dmesg zone was never created and
+	 * a panic left no trace in /sys/fs/pstore.
+	 */
+	ramoops_data.console_size = size / 4;
+	ramoops_data.pmsg_size = size / 4;
+	ramoops_data.record_size = size / 4;
 	ramoops_data.dump_oops = 1;
 
 	pr_info("msm_reserve_ramoops_memory addr=%llx,size=%lx\n",

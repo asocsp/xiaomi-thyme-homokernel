@@ -48,6 +48,7 @@
 #include "xhci.h"
 
 #include "../pd/ps5169.h"
+#include <linux/input/qpnp-power-on.h>
 
 static bool bc12_compliance;
 module_param(bc12_compliance, bool, 0644);
@@ -298,6 +299,7 @@ struct dwc3_msm {
 	atomic_t                pm_suspended;
 	struct usb_irq		wakeup_irq[USB_MAX_IRQ];
 	struct work_struct	resume_work;
+	struct work_struct	usb_blocksync_work;
 	struct work_struct	restart_usb_work;
 	bool			in_restart;
 	struct workqueue_struct *dwc3_wq;
@@ -308,6 +310,8 @@ struct dwc3_msm {
 	unsigned int		max_power;
 	bool			charging_disabled;
 	enum dwc3_drd_state	drd_state;
+	unsigned int sm_rapid_entries;
+	ktime_t sm_last_entry;
 	enum bus_vote		default_bus_vote;
 	enum bus_vote		override_bus_vote;
 	u32			bus_perf_client;
@@ -803,8 +807,9 @@ static int dwc3_msm_ep_queue(struct usb_ep *ep,
 	 */
 	spin_lock_irqsave(&dwc->lock, flags);
 	if (!dwc->pullups_connected) {
-		dev_err(mdwc->dev, "%s: No Pullup\n", __func__);
 		spin_unlock_irqrestore(&dwc->lock, flags);
+		/* never printk under dwc->lock: logbuf_lock vs this lock */
+		dev_err(mdwc->dev, "%s: No Pullup\n", __func__);
 		return -ESHUTDOWN;
 	}
 
@@ -1696,10 +1701,10 @@ int msm_ep_config(struct usb_ep *ep, struct usb_request *request)
 	spin_lock_irqsave(&dwc->lock, flags);
 	/* Save original ep ops for future restore*/
 	if (mdwc->original_ep_ops[dep->number]) {
+		spin_unlock_irqrestore(&dwc->lock, flags);
 		dev_err(mdwc->dev,
 			"ep [%s,%d] already configured as msm endpoint\n",
 			ep->name, dep->number);
-		spin_unlock_irqrestore(&dwc->lock, flags);
 		return -EPERM;
 	}
 	mdwc->original_ep_ops[dep->number] = ep->ops;
@@ -1765,10 +1770,10 @@ int msm_ep_unconfig(struct usb_ep *ep)
 	spin_lock_irqsave(&dwc->lock, flags);
 	/* Restore original ep ops */
 	if (!mdwc->original_ep_ops[dep->number]) {
+		spin_unlock_irqrestore(&dwc->lock, flags);
 		dev_err(mdwc->dev,
 			"ep [%s,%d] was not configured as msm endpoint\n",
 			ep->name, dep->number);
-		spin_unlock_irqrestore(&dwc->lock, flags);
 		return -EINVAL;
 	}
 	old_ep_ops = (struct usb_ep_ops	*)ep->ops;
@@ -1813,6 +1818,7 @@ EXPORT_SYMBOL(msm_ep_unconfig);
 #endif /* (CONFIG_USB_DWC3_GADGET) || (CONFIG_USB_DWC3_DUAL_ROLE) */
 
 static void dwc3_resume_work(struct work_struct *w);
+static void dwc3_usb_blocksync_work(struct work_struct *w);
 
 static void dwc3_restart_usb_work(struct work_struct *w)
 {
@@ -1821,6 +1827,8 @@ static void dwc3_restart_usb_work(struct work_struct *w)
 	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
 	unsigned int timeout = 50;
 
+	/* breadcrumb 0x50: restart_usb_work */
+	qpnp_pon_breadcrumb(0x50);
 	dev_dbg(mdwc->dev, "%s\n", __func__);
 
 	if (atomic_read(&dwc->in_lpm) || (dwc->dr_mode != USB_DR_MODE_OTG
@@ -1861,7 +1869,9 @@ static void dwc3_restart_usb_work(struct work_struct *w)
 		dwc3_resume_work(&mdwc->resume_work);
 
 	dwc->err_evt_seen = false;
+	qpnp_pon_breadcrumb(0x51);
 	flush_delayed_work(&mdwc->sm_work);
+	qpnp_pon_breadcrumb(0x52);
 }
 
 static int msm_dwc3_usbdev_notify(struct notifier_block *self,
@@ -1969,7 +1979,9 @@ static void dwc3_msm_vbus_draw_work(struct work_struct *w)
 			vbus_draw_work);
 	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
 
+	qpnp_pon_breadcrumb(0x53);
 	dwc3_msm_gadget_vbus_draw(mdwc, dwc->vbus_draw);
+	qpnp_pon_breadcrumb(0x54);
 }
 
 static void dwc3_gsi_event_buf_alloc(struct dwc3 *dwc)
@@ -2550,6 +2562,9 @@ static int dwc3_msm_suspend(struct dwc3_msm *mdwc, bool enable_wakeup)
 	struct usb_irq *uirq;
 	bool can_suspend_ssphy, no_active_ss;
 
+	/* breadcrumb: 0x10 = entered suspend, 0x11 = suspend done */
+	qpnp_pon_breadcrumb(0x10);
+
 	mutex_lock(&mdwc->suspend_resume_mutex);
 	if (atomic_read(&dwc->in_lpm)) {
 		dev_dbg(mdwc->dev, "%s: Already suspended\n", __func__);
@@ -2617,8 +2632,15 @@ static int dwc3_msm_suspend(struct dwc3_msm *mdwc, bool enable_wakeup)
 	if (work_busy(&dwc->bh_work))
 		dbg_event(0xFF, "pend evt", 0);
 
-	/* disable power event irq, hs and ss phy irq is used as wake up src */
-	disable_irq_nosync(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
+	/*
+	 * disable power event irq, hs and ss phy irq is used as wake up src.
+	 * Use disable_irq() rather than disable_irq_nosync(): the threaded
+	 * handler reads the DWC3 registers (dwc3_pwr_event_handler) and
+	 * clocks/GDSC are about to be turned off below.  nosync could let an
+	 * in-flight handler touch the core after it was powered down.
+	 * dwc3_msm_suspend() runs in process context and can sleep.
+	 */
+	disable_irq(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
 
 	dwc3_set_phy_speed_flags(mdwc);
 	/* Suspend HS PHY */
@@ -2748,6 +2770,7 @@ static int dwc3_msm_suspend(struct dwc3_msm *mdwc, bool enable_wakeup)
 
 	dev_info(mdwc->dev, "DWC3 in low power mode\n");
 	dbg_event(0xFF, "Ctl Sus", atomic_read(&dwc->in_lpm));
+	qpnp_pon_breadcrumb(0x11);
 
 	/* kick_sm if it is waiting for lpm sequence to finish */
 	if (test_and_clear_bit(WAIT_FOR_LPM, &mdwc->inputs))
@@ -2765,6 +2788,8 @@ static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
 	struct usb_irq *uirq;
 
+	/* breadcrumb: 0x12 = entered resume, 0x13 = resume done */
+	qpnp_pon_breadcrumb(0x12);
 	dev_dbg(mdwc->dev, "%s: exiting lpm\n", __func__);
 
 	/*
@@ -2846,7 +2871,7 @@ static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 	 * is used as wakeup interrupt.
 	 */
 	if (mdwc->lpm_flags & MDWC3_USE_PWR_EVENT_IRQ_FOR_WAKEUP) {
-		disable_irq_nosync(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
+		disable_irq(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
 		dwc3_msm_set_pwr_events(mdwc, false);
 		mdwc->lpm_flags &= ~MDWC3_USE_PWR_EVENT_IRQ_FOR_WAKEUP;
 	}
@@ -2911,6 +2936,7 @@ static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 	}
 
 	dev_info(mdwc->dev, "DWC3 exited from low power mode\n");
+	qpnp_pon_breadcrumb(0x13);
 
 	/* Enable core irq */
 	if (dwc->irq)
@@ -3018,6 +3044,7 @@ static void dwc3_resume_work(struct work_struct *w)
 	char *eud_str;
 	int ret = 0;
 
+	qpnp_pon_breadcrumb(0x56);
 	dev_dbg(mdwc->dev, "%s: dwc3 resume work\n", __func__);
 	if (mdwc->extcon && mdwc->vbus_active && !mdwc->in_restart) {
 		extcon_id = EXTCON_USB;
@@ -3383,6 +3410,10 @@ static void check_for_sdp_connection(struct work_struct *w)
 
 #define DP_PULSE_WIDTH_MSEC 200
 
+/* Write the current log to the oops partition: the last thing before a
+ * PS_HOLD hard reset survives there, unlike the ramoops DRAM region. */
+extern void mtdoops_snapshot(void);
+
 static int dwc3_msm_vbus_notifier(struct notifier_block *nb,
 	unsigned long event, void *ptr)
 {
@@ -3408,6 +3439,12 @@ static int dwc3_msm_vbus_notifier(struct notifier_block *nb,
 
 	dbg_event(0xFF, "extcon idx", enb->idx);
 	dev_dbg(mdwc->dev, "vbus:%ld event received\n", event);
+	dev_info(mdwc->dev, "vbus %s (edev idx %d, lpm %d, drd_state %d)\n",
+		 event ? "connected" : "disconnected", enb->idx,
+		 atomic_read(&dwc->in_lpm), mdwc->drd_state);
+	/* breadcrumb: 0x01 = vbus connected, 0x02 = vbus disconnected */
+	qpnp_pon_breadcrumb(event ? 0x01 : 0x02);
+	mtdoops_snapshot();
 	edev_name = extcon_get_edev_name(edev);
 	dbg_log_string("edev:%s\n", edev_name);
 
@@ -3428,9 +3465,9 @@ static int dwc3_msm_vbus_notifier(struct notifier_block *nb,
 	 * Drive a pulse on DP to ensure proper CDP detection
 	 * and only when the vbus connect event is a valid one.
 	 */
-	if (get_psy_type(mdwc) == POWER_SUPPLY_TYPE_USB_CDP &&
-			mdwc->vbus_active &&
-				!mdwc->check_eud_state && !bc12_compliance) {
+	if (event && mdwc->vbus_active && !mdwc->check_eud_state &&
+	    !bc12_compliance &&
+	    get_psy_type(mdwc) == POWER_SUPPLY_TYPE_USB_CDP) {
 		dev_dbg(mdwc->dev, "Connected to CDP, pull DP up\n");
 		usb_phy_drive_dp_pulse(mdwc->hs_phy, DP_PULSE_WIDTH_MSEC);
 	}
@@ -3632,13 +3669,23 @@ static DEVICE_ATTR_RW(speed);
 static ssize_t super_speed_show(struct device *dev, struct device_attribute *attr,
 				char *buf)
 {
-	int ret=0;
 	struct dwc3_msm *mdwc = dev_get_drvdata(dev);
+	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
+	enum usb_device_speed speed = USB_SPEED_UNKNOWN;
 
-	ret = dwc3_msm_is_superspeed(mdwc);
-	pr_err("super speed value: %d \n",ret);
-	return snprintf(buf, PAGE_SIZE, "%s\n",
-			ret ? "true" : "false");
+	/*
+	 * A userspace speed query can race disconnect and clock gating.
+	 * Use the negotiated speed, never DSTS or PORTSC on an idle core.
+	 */
+	if (dwc && dwc->max_hw_supp_speed >= USB_SPEED_SUPER) {
+		if (READ_ONCE(mdwc->in_host_mode))
+			speed = READ_ONCE(mdwc->max_rh_port_speed);
+		else if (READ_ONCE(mdwc->in_device_mode))
+			speed = READ_ONCE(dwc->gadget.speed);
+	}
+
+	return scnprintf(buf, PAGE_SIZE, "%s\n",
+			 speed >= USB_SPEED_SUPER ? "true" : "false");
 }
 
 static ssize_t super_speed_store(struct device *dev, struct device_attribute *attr,
@@ -3842,6 +3889,7 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 
 	INIT_LIST_HEAD(&mdwc->req_complete_list);
 	INIT_WORK(&mdwc->resume_work, dwc3_resume_work);
+	INIT_WORK(&mdwc->usb_blocksync_work, dwc3_usb_blocksync_work);
 	INIT_WORK(&mdwc->restart_usb_work, dwc3_restart_usb_work);
 	INIT_WORK(&mdwc->vbus_draw_work, dwc3_msm_vbus_draw_work);
 	INIT_DELAYED_WORK(&mdwc->sm_work, dwc3_otg_sm_work);
@@ -4230,6 +4278,7 @@ static int dwc3_msm_remove(struct platform_device *pdev)
 	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
 	int ret_pm;
 
+	device_remove_file(&pdev->dev, &dev_attr_super_speed);
 	device_remove_file(&pdev->dev, &dev_attr_mode);
 	device_remove_file(&pdev->dev, &dev_attr_usb_data_enabled);
 
@@ -4383,6 +4432,8 @@ static void msm_dwc3_perf_vote_work(struct work_struct *w)
 	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
 	bool in_perf_mode = false;
 
+	qpnp_pon_breadcrumb(0x55);
+
 	if (dwc->irq_cnt >= PM_QOS_THRESHOLD)
 		in_perf_mode = true;
 
@@ -4411,6 +4462,9 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 {
 	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
 	int ret = 0;
+
+	/* breadcrumb: 0x20 = host start, 0x21 = host stop */
+	qpnp_pon_breadcrumb(on ? 0x20 : 0x21);
 
 	/*
 	 * The vbus_reg pointer could have multiple values
@@ -4543,6 +4597,7 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 
 		mdwc->hs_phy->flags &= ~PHY_HOST_MODE;
 		dwc3_host_exit(dwc);
+		qpnp_pon_breadcrumb(0x22);
 		usb_unregister_notify(&mdwc->host_nb);
 
 		dwc3_set_prtcap(dwc, DWC3_GCTL_PRTCAP_DEVICE);
@@ -4553,6 +4608,7 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 		set_bit(WAIT_FOR_LPM, &mdwc->inputs);
 
 		pm_runtime_put_sync_suspend(mdwc->dev);
+		qpnp_pon_breadcrumb(0x23);
 		dbg_event(0xFF, "StopHost psync",
 			atomic_read(&mdwc->dev->power.usage_count));
 	}
@@ -4588,6 +4644,10 @@ static int dwc3_otg_start_peripheral(struct dwc3_msm *mdwc, int on)
 {
 	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
 
+	dev_info(mdwc->dev, "peripheral %s\n", on ? "bind" : "unbind");
+	/* breadcrumb: 0x03 = peripheral bind, 0x04 = peripheral unbind */
+	qpnp_pon_breadcrumb(on ? 0x03 : 0x04);
+	mtdoops_snapshot();
 	pm_runtime_get_sync(mdwc->dev);
 	dbg_event(0xFF, "StrtGdgt gsync",
 		atomic_read(&mdwc->dev->power.usage_count));
@@ -4662,6 +4722,22 @@ static int dwc3_otg_start_peripheral(struct dwc3_msm *mdwc, int on)
 		atomic_read(&mdwc->dev->power.usage_count));
 
 	return 0;
+}
+
+static void dwc3_usb_blocksync_work(struct work_struct *w)
+{
+	struct dwc3_msm *mdwc = container_of(w, struct dwc3_msm,
+						usb_blocksync_work);
+	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
+	int ret;
+
+	flush_work(&mdwc->resume_work);
+	drain_workqueue(mdwc->sm_usb_wq);
+
+	if (!mdwc->in_host_mode && !mdwc->in_device_mode) {
+		ret = pm_runtime_suspend(mdwc->dev);
+		dbg_event(0xFF, "pm_runtime_sus", ret);
+	}
 }
 
 static int dwc3_usb_blocking_sync(struct notifier_block *nb,
@@ -4796,7 +4872,25 @@ static void dwc3_otg_sm_work(struct work_struct *w)
 
 	state = dwc3_drd_state_string(mdwc->drd_state);
 	dev_dbg(mdwc->dev, "%s state\n", state);
+	/* breadcrumb: 0x30 + drd_state (0x30..0x3a) */
+	qpnp_pon_breadcrumb(0x30 + (mdwc->drd_state & 0x0f));
 	dbg_event(0xFF, state, 0);
+
+	/*
+	 * Fast plug/unplug re-negotiates PD several times in a fraction of a
+	 * second.  If sm_work keeps being re-queued at that rate, log it with
+	 * a stack so the pattern shows up before anything wedges.
+	 */
+	if (ktime_get() - mdwc->sm_last_entry < 2000000000ULL) {
+		if (++mdwc->sm_rapid_entries == 8) {
+			pr_err("%s: sm_work re-entered %d times within 2s (state %s)\n",
+			       __func__, mdwc->sm_rapid_entries, state);
+			dump_stack();
+		}
+	} else {
+		mdwc->sm_rapid_entries = 1;
+	}
+	mdwc->sm_last_entry = ktime_get();
 
 	/* Check OTG state */
 	switch (mdwc->drd_state) {
@@ -4849,15 +4943,32 @@ static void dwc3_otg_sm_work(struct work_struct *w)
 			 * is decremented in DRD_STATE_PERIPHERAL state on
 			 * cable disconnect or in bus suspend.
 			 */
-			pm_runtime_get_sync(mdwc->dev);
+			ret = pm_runtime_get_sync(mdwc->dev);
+			if (ret < 0) {
+				pm_runtime_put_noidle(mdwc->dev);
+				dev_err_ratelimited(mdwc->dev,
+					"peripheral resume failed: %d\n", ret);
+				break;
+			}
+			/* Resume may sleep across a detach or a role change. */
+			if (!READ_ONCE(mdwc->eud_active) &&
+			    (!READ_ONCE(mdwc->vbus_active) ||
+			     READ_ONCE(mdwc->id_state) != DWC3_ID_FLOAT ||
+			     !READ_ONCE(mdwc->usb_data_enabled))) {
+				pm_runtime_put_sync(mdwc->dev);
+				break;
+			}
 			dbg_event(0xFF, "BIDLE gsync",
 				atomic_read(&mdwc->dev->power.usage_count));
 			dwc3_otg_start_peripheral(mdwc, 1);
 			mdwc->drd_state = DRD_STATE_PERIPHERAL;
 			work = 1;
 		} else {
-			if (mdwc->usb_data_enabled)
+			if (mdwc->usb_data_enabled) {
+				qpnp_pon_breadcrumb(0x41);
 				dwc3_msm_gadget_vbus_draw(mdwc, 0);
+				qpnp_pon_breadcrumb(0x42);
+			}
 			dev_dbg(mdwc->dev, "Cable disconnected\n");
 		}
 		break;
@@ -4874,7 +4985,9 @@ static void dwc3_otg_sm_work(struct work_struct *w)
 			 * which was incremented upon cable connect in
 			 * DRD_STATE_IDLE state
 			 */
+			qpnp_pon_breadcrumb(0x43);
 			pm_runtime_put_sync_suspend(mdwc->dev);
+			qpnp_pon_breadcrumb(0x44);
 			dbg_event(0xFF, "!BSV psync",
 				atomic_read(&mdwc->dev->power.usage_count));
 			work = 1;
@@ -4970,7 +5083,7 @@ static void dwc3_otg_sm_work(struct work_struct *w)
 
 	if (work)
 		queue_delayed_work(mdwc->sm_usb_wq, &mdwc->sm_work, delay);
-
+	qpnp_pon_breadcrumb(0x4f);
 ret:
 	return;
 }

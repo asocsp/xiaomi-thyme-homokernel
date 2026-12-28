@@ -6,8 +6,6 @@
 #ifndef __F2FS_IOSTAT_H__
 #define __F2FS_IOSTAT_H__
 
-struct bio_post_read_ctx;
-
 #ifdef CONFIG_F2FS_IOSTAT
 
 #define DEFAULT_IOSTAT_PERIOD_MS	3000
@@ -34,50 +32,39 @@ extern void f2fs_reset_iostat(struct f2fs_sb_info *sbi);
 extern void f2fs_update_iostat(struct f2fs_sb_info *sbi,
 			enum iostat_type type, unsigned long long io_bytes);
 
+/* All buffered I/O uses f2fs_bioset. Keep the inline vectors after bio. */
 struct bio_iostat_ctx {
 	struct f2fs_sb_info *sbi;
 	unsigned long submit_ts;
 	enum page_type type;
-	struct bio_post_read_ctx *post_read_ctx;
+	struct bio bio;
 };
 
-static inline void iostat_update_submit_ctx(struct bio *bio,
-			enum page_type type)
-{
-	struct bio_iostat_ctx *iostat_ctx = bio->bi_private;
+#define F2FS_IOSTAT_PAD offsetof(struct bio_iostat_ctx, bio)
 
-	iostat_ctx->submit_ts = jiffies;
-	iostat_ctx->type = type;
+static inline void iostat_update_submit_ctx(struct f2fs_sb_info *sbi,
+					    struct bio *bio, enum page_type type)
+{
+	struct bio_iostat_ctx *ctx = container_of(bio, struct bio_iostat_ctx, bio);
+
+	/* Initialize even on pool reuse. Never take over bi_private. */
+	ctx->sbi = READ_ONCE(sbi->iostat_enable) ? sbi : NULL;
+	if (ctx->sbi) {
+		ctx->submit_ts = jiffies;
+		ctx->type = type;
+	}
 }
 
-static inline struct bio_post_read_ctx *get_post_read_ctx(struct bio *bio)
-{
-	struct bio_iostat_ctx *iostat_ctx = bio->bi_private;
-
-	return iostat_ctx->post_read_ctx;
-}
-
-extern void iostat_update_and_unbind_ctx(struct bio *bio, int rw);
-extern void iostat_alloc_and_bind_ctx(struct f2fs_sb_info *sbi,
-		struct bio *bio, struct bio_post_read_ctx *ctx);
-extern int f2fs_init_iostat_processing(void);
-extern void f2fs_destroy_iostat_processing(void);
+void f2fs_iostat_complete(struct bio *bio, int rw);
 extern int f2fs_init_iostat(struct f2fs_sb_info *sbi);
 extern void f2fs_destroy_iostat(struct f2fs_sb_info *sbi);
 #else
 static inline void f2fs_update_iostat(struct f2fs_sb_info *sbi,
 		enum iostat_type type, unsigned long long io_bytes) {}
-static inline void iostat_update_and_unbind_ctx(struct bio *bio, int rw) {}
-static inline void iostat_alloc_and_bind_ctx(struct f2fs_sb_info *sbi,
-		struct bio *bio, struct bio_post_read_ctx *ctx) {}
-static inline void iostat_update_submit_ctx(struct bio *bio,
-		enum page_type type) {}
-static inline struct bio_post_read_ctx *get_post_read_ctx(struct bio *bio)
-{
-	return bio->bi_private;
-}
-static inline int f2fs_init_iostat_processing(void) { return 0; }
-static inline void f2fs_destroy_iostat_processing(void) {}
+#define F2FS_IOSTAT_PAD 0
+static inline void f2fs_iostat_complete(struct bio *bio, int rw) {}
+static inline void iostat_update_submit_ctx(struct f2fs_sb_info *sbi,
+					    struct bio *bio, enum page_type type) {}
 static inline int f2fs_init_iostat(struct f2fs_sb_info *sbi) { return 0; }
 static inline void f2fs_destroy_iostat(struct f2fs_sb_info *sbi) {}
 #endif

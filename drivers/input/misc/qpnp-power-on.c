@@ -238,6 +238,8 @@ module_param_named(
 
 static struct qpnp_pon *sys_reset_dev;
 static struct qpnp_pon *modem_reset_dev;
+/* last qpnp_pon device that probed: target of qpnp_pon_breadcrumb() */
+static struct qpnp_pon *breadcrumb_dev;
 static DEFINE_SPINLOCK(spon_list_slock);
 static LIST_HEAD(spon_dev_list);
 
@@ -384,6 +386,66 @@ int qpnp_pon_set_restart_reason(enum pon_restart_reason reason)
 	return rc;
 }
 EXPORT_SYMBOL(qpnp_pon_set_restart_reason);
+
+/*
+ * qpnp_pon_reset_marker() - leave a bit in the PMIC reboot-spare register
+ *
+ * The panic and orderly-restart paths cannot persist their log on this
+ * device: mtdoops' panic branch needs mtd_panic_write() and mtd0 is
+ * block2mtd, which has none.  Writing one bit to a spare register (SPMI
+ * writes poll with udelay, so this is safe with IRQs off inside panic)
+ * survives the reset, and qpnp_pon_dump_reset_regs() reports it at the
+ * next boot.
+ */
+/*
+ * qpnp_pon_reset_marker_bits() - set bits in the PMIC reboot-spare register
+ *
+ * Same as qpnp_pon_reset_marker(), but for a field that is written in one
+ * go (e.g. the watchdog bark marker plus the stuck cpu number).
+ */
+void qpnp_pon_reset_marker_bits(u8 mask, u8 val)
+{
+	struct qpnp_pon *pon = sys_reset_dev;
+
+	if (!pon || !mask)
+		return;
+
+	qpnp_pon_masked_write(pon, QPNP_PON_XVDD_RB_SPARE(pon), mask,
+			      val & mask);
+}
+EXPORT_SYMBOL_GPL(qpnp_pon_reset_marker_bits);
+
+void qpnp_pon_reset_marker(unsigned long bit)
+{
+	struct qpnp_pon *pon = sys_reset_dev;
+
+	if (!pon || !bit)
+		return;
+
+	qpnp_pon_masked_write(pon, QPNP_PON_XVDD_RB_SPARE(pon), bit, bit);
+}
+EXPORT_SYMBOL_GPL(qpnp_pon_reset_marker);
+
+/*
+ * qpnp_pon_breadcrumb() - store the last reached state of a subsystem
+ *
+ * Written to the reboot-spare register of the last probed PON device (a
+ * secondary PMIC, so it does not collide with the reset markers kept in
+ * the system-reset PMIC's spare register).  After a hard reset the next
+ * boot prints it as "PON diag: breadcrumb ...".  The write is a single
+ * masked regmap write; the SPMI regmap uses a spinlock, so it is safe in
+ * irq and atomic context.
+ */
+void qpnp_pon_breadcrumb(u8 val)
+{
+	struct qpnp_pon *pon = breadcrumb_dev;
+
+	if (!pon)
+		return;
+
+	qpnp_pon_masked_write(pon, QPNP_PON_XVDD_RB_SPARE(pon), 0xff, val);
+}
+EXPORT_SYMBOL_GPL(qpnp_pon_breadcrumb);
 
 /*
  * qpnp_pon_check_hard_reset_stored() - Checks if the PMIC need to
@@ -650,6 +712,11 @@ int qpnp_pon_system_pwr_off(enum pon_power_off_type type)
 
 	if (!sys_reset_dev)
 		return -ENODEV;
+
+	/* the requested power-off type and the caller, in case a reset path
+	 * that never reaches msm-poweroff.c's deassert probe runs this */
+	pr_emerg("qpnp_pon: system_pwr_off type=%d\n", type);
+	dump_stack();
 
 	rc = qpnp_pon_reset_config(sys_reset_dev, type);
 	if (rc) {
@@ -2133,6 +2200,129 @@ static int qpnp_pon_configure_s3_reset(struct qpnp_pon *pon)
 	return 0;
 }
 
+/*
+ * Diagnostic: the boot messages above only show the first set bit of each
+ * reason register.  When the device comes back from a PS_HOLD reset with
+ * no kernel caller (deassert_ps_hold() not reached, no panic, no watchdog
+ * bark) the raw PMIC state is the only thing that can tell a PMIC fault or
+ * a watchdog reset apart from an orderly handoff, so print the reason and
+ * reset-configuration registers as they are right after the reset.
+ */
+static void qpnp_pon_dump_reset_regs(struct qpnp_pon *pon, bool sys_reset)
+{
+	static const char *const reason_names[] = {
+		"PON_REASON1",
+		"PON_WARM_RESET_REASON1",
+		"PON_WARM_RESET_REASON2",
+		"POFF_REASON1",
+		"PON_OFF_REASON",
+		"FAULT_REASON1",
+		"S3_RESET_REASON",
+	};
+	static const char *const ctl_names[] = {
+		"PS_HOLD_RST_CTL",
+		"PS_HOLD_RST_CTL2",
+		"WD_RST_S2_CTL",
+		"WD_RST_S2_CTL2",
+		"SW_RST_S2_CTL",
+		"SW_RST_S2_CTL2",
+		"SW_RST_GO",
+		"PON_S3_SRC",
+		"PON_S3_DBC_CTL",
+		"PON_SMPL_CTL",
+		"PON_TRIGGER_EN",
+		"PON_RT_STS",
+		"XVDD_RB_SPARE",
+		"SOFT_RB_SPARE",
+	};
+	u16 reason_addr[ARRAY_SIZE(reason_names)];
+	u16 ctl_addr[ARRAY_SIZE(ctl_names)];
+	unsigned int val;
+	int i;
+
+	reason_addr[0] = QPNP_PON_REASON1(pon);
+	reason_addr[1] = QPNP_PON_WARM_RESET_REASON1(pon);
+	reason_addr[2] = QPNP_PON_WARM_RESET_REASON2(pon);
+	reason_addr[3] = QPNP_POFF_REASON1(pon);
+	reason_addr[4] = QPNP_PON_OFF_REASON(pon);
+	reason_addr[5] = QPNP_FAULT_REASON1(pon);
+	reason_addr[6] = QPNP_S3_RESET_REASON(pon);
+
+	ctl_addr[0] = QPNP_PON_PS_HOLD_RST_CTL(pon);
+	ctl_addr[1] = QPNP_PON_PS_HOLD_RST_CTL2(pon);
+	ctl_addr[2] = QPNP_PON_WD_RST_S2_CTL(pon);
+	ctl_addr[3] = QPNP_PON_WD_RST_S2_CTL2(pon);
+	ctl_addr[4] = QPNP_PON_SW_RST_S2_CTL(pon);
+	ctl_addr[5] = QPNP_PON_SW_RST_S2_CTL2(pon);
+	ctl_addr[6] = QPNP_PON_SW_RST_GO(pon);
+	ctl_addr[7] = QPNP_PON_S3_SRC(pon);
+	ctl_addr[8] = QPNP_PON_S3_DBC_CTL(pon);
+	ctl_addr[9] = QPNP_PON_SMPL_CTL(pon);
+	ctl_addr[10] = QPNP_PON_TRIGGER_EN(pon);
+	ctl_addr[11] = QPNP_PON_RT_STS(pon);
+	ctl_addr[12] = QPNP_PON_XVDD_RB_SPARE(pon);
+	ctl_addr[13] = QPNP_PON_SOFT_RB_SPARE(pon);
+
+	for (i = 0; i < ARRAY_SIZE(reason_addr); i++) {
+		if (qpnp_pon_read(pon, reason_addr[i], &val))
+			continue;
+		dev_info(pon->dev, "PON diag: %s (0x%04x) = 0x%02x\n",
+			 reason_names[i], reason_addr[i], val & 0xff);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(ctl_addr); i++) {
+		if (qpnp_pon_read(pon, ctl_addr[i], &val))
+			continue;
+		dev_info(pon->dev, "PON diag: %s (0x%04x) = 0x%02x\n",
+			 ctl_names[i], ctl_addr[i], val & 0xff);
+	}
+
+	if (qpnp_pon_read(pon, QPNP_PON_XVDD_RB_SPARE(pon), &val))
+		return;
+
+	/*
+	 * The debug breadcrumb is written to a secondary PMIC.  Its
+	 * XVDD_RB_SPARE is a breadcrumb, not a reset marker.
+	 */
+	if (!sys_reset) {
+		if (val & 0xff)
+			dev_info(pon->dev, "PON diag: breadcrumb 0x%02x (secondary PON)\n",
+				 val & 0xff);
+		qpnp_pon_masked_write(pon, QPNP_PON_XVDD_RB_SPARE(pon), 0xff, 0);
+		return;
+	}
+
+	if (val & QPNP_PON_RB_MARK_ALL) {
+		u8 marker = val & QPNP_PON_RB_MARK_ALL;
+		u8 cpu = (marker & QPNP_PON_RB_MARK_CPU_MASK) >>
+				QPNP_PON_RB_MARK_CPU_SHIFT;
+		char cpu_name[8];
+
+		if (cpu)
+			scnprintf(cpu_name, sizeof(cpu_name), " CPU%d", cpu - 1);
+		else
+			cpu_name[0] = '\0';
+
+		dev_info(pon->dev,
+			 "PON diag: reset marker 0x%02x%s%s%s%s%s\n",
+			 marker,
+			 (marker & QPNP_PON_RB_MARK_PANIC) ? " PANIC" : "",
+			 (marker & QPNP_PON_RB_MARK_RESTART) ?
+							" KERNEL_RESTART" : "",
+			 (marker & QPNP_PON_RB_MARK_PING) ?
+							" WATCHDOG_PING" : "",
+			 (marker & QPNP_PON_RB_MARK_WATCHDOG) ?
+							" WATCHDOG_BARK" : "",
+			 cpu_name);
+		if (marker & QPNP_PON_RB_MARK_WATCHDOG && cpu)
+			dev_info(pon->dev,
+				 "PON diag: watchdog ping never came back from cpu%u\n",
+				 cpu - 1);
+		qpnp_pon_masked_write(pon, QPNP_PON_XVDD_RB_SPARE(pon),
+				      QPNP_PON_RB_MARK_ALL, 0);
+	}
+}
+
 static int qpnp_pon_read_hardware_info(struct qpnp_pon *pon, bool sys_reset)
 {
 	struct device *dev = pon->dev;
@@ -2232,6 +2422,8 @@ static int qpnp_pon_read_hardware_info(struct qpnp_pon *pon, bool sys_reset)
 	    of_property_read_bool(dev->of_node, "qcom,uvlo-panic")) {
 		panic("UVLO occurred");
 	}
+
+	qpnp_pon_dump_reset_regs(pon, sys_reset);
 
 	return 0;
 }
@@ -2443,6 +2635,8 @@ static int qpnp_pon_probe(struct platform_device *pdev)
 		sys_reset_dev = pon;
 	if (modem_reset)
 		modem_reset_dev = pon;
+	/* the last PMIC to probe: used for the debug breadcrumb */
+	breadcrumb_dev = pon;
 
 	qpnp_pon_debugfs_init(pon);
 

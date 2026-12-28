@@ -14,10 +14,6 @@
 #include "iostat.h"
 #include <trace/events/f2fs.h>
 
-#define NUM_PREALLOC_IOSTAT_CTXS	128
-static struct kmem_cache *bio_iostat_ctx_cache;
-static mempool_t *bio_iostat_ctx_pool;
-
 int __maybe_unused iostat_info_seq_show(struct seq_file *seq, void *offset)
 {
 	struct super_block *sb = seq->private;
@@ -180,19 +176,22 @@ void f2fs_update_iostat(struct f2fs_sb_info *sbi,
 	f2fs_record_iostat(sbi);
 }
 
-static inline void __update_iostat_latency(struct bio_iostat_ctx *iostat_ctx,
-				int rw, bool is_sync)
+void f2fs_iostat_complete(struct bio *bio, int rw)
 {
-	unsigned long ts_diff;
-	unsigned int iotype = iostat_ctx->type;
-	unsigned long flags;
+	struct bio_iostat_ctx *iostat_ctx = container_of(bio, struct bio_iostat_ctx, bio);
 	struct f2fs_sb_info *sbi = iostat_ctx->sbi;
-	struct iostat_lat_info *io_lat = sbi->iostat_io_lat;
+	struct iostat_lat_info *io_lat;
+	unsigned long ts_diff, flags;
+	unsigned int iotype;
+	bool is_sync;
 	int idx;
 
-	if (!sbi->iostat_enable)
+	if (!sbi || !READ_ONCE(sbi->iostat_enable))
 		return;
 
+	io_lat = sbi->iostat_io_lat;
+	iotype = iostat_ctx->type;
+	is_sync = bio->bi_opf & REQ_SYNC;
 	ts_diff = jiffies - iostat_ctx->submit_ts;
 	if (iotype >= META_FLUSH)
 		iotype = META;
@@ -212,58 +211,6 @@ static inline void __update_iostat_latency(struct bio_iostat_ctx *iostat_ctx,
 	if (ts_diff > io_lat->peak_lat[idx][iotype])
 		io_lat->peak_lat[idx][iotype] = ts_diff;
 	spin_unlock_irqrestore(&sbi->iostat_lat_lock, flags);
-}
-
-void iostat_update_and_unbind_ctx(struct bio *bio, int rw)
-{
-	struct bio_iostat_ctx *iostat_ctx = bio->bi_private;
-	bool is_sync = bio->bi_opf & REQ_SYNC;
-
-	if (rw == 0)
-		bio->bi_private = iostat_ctx->post_read_ctx;
-	else
-		bio->bi_private = iostat_ctx->sbi;
-	__update_iostat_latency(iostat_ctx, rw, is_sync);
-	mempool_free(iostat_ctx, bio_iostat_ctx_pool);
-}
-
-void iostat_alloc_and_bind_ctx(struct f2fs_sb_info *sbi,
-		struct bio *bio, struct bio_post_read_ctx *ctx)
-{
-	struct bio_iostat_ctx *iostat_ctx;
-	/* Due to the mempool, this never fails. */
-	iostat_ctx = mempool_alloc(bio_iostat_ctx_pool, GFP_NOFS);
-	iostat_ctx->sbi = sbi;
-	iostat_ctx->submit_ts = 0;
-	iostat_ctx->type = 0;
-	iostat_ctx->post_read_ctx = ctx;
-	bio->bi_private = iostat_ctx;
-}
-
-int __init f2fs_init_iostat_processing(void)
-{
-	bio_iostat_ctx_cache =
-		kmem_cache_create("f2fs_bio_iostat_ctx",
-				  sizeof(struct bio_iostat_ctx), 0, 0, NULL);
-	if (!bio_iostat_ctx_cache)
-		goto fail;
-	bio_iostat_ctx_pool =
-		mempool_create_slab_pool(NUM_PREALLOC_IOSTAT_CTXS,
-					 bio_iostat_ctx_cache);
-	if (!bio_iostat_ctx_pool)
-		goto fail_free_cache;
-	return 0;
-
-fail_free_cache:
-	kmem_cache_destroy(bio_iostat_ctx_cache);
-fail:
-	return -ENOMEM;
-}
-
-void f2fs_destroy_iostat_processing(void)
-{
-	mempool_destroy(bio_iostat_ctx_pool);
-	kmem_cache_destroy(bio_iostat_ctx_cache);
 }
 
 int f2fs_init_iostat(struct f2fs_sb_info *sbi)

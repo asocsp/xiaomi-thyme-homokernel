@@ -38,7 +38,7 @@ static struct bio_set f2fs_bioset;
 int __init f2fs_init_bioset(void)
 {
 	return bioset_init(&f2fs_bioset, F2FS_BIO_POOL_SIZE,
-					0, BIOSET_NEED_BVECS);
+			   F2FS_IOSTAT_PAD, BIOSET_NEED_BVECS);
 }
 
 void f2fs_destroy_bioset(void)
@@ -271,7 +271,7 @@ static void f2fs_read_end_io(struct bio *bio)
 	struct bio_post_read_ctx *ctx;
 	bool intask = in_task();
 
-	iostat_update_and_unbind_ctx(bio, 0);
+	f2fs_iostat_complete(bio, 0);
 	ctx = bio->bi_private;
 
 	if (time_to_inject(sbi, FAULT_READ_IO)) {
@@ -311,7 +311,7 @@ static void f2fs_write_end_io(struct bio *bio)
 	struct bio_vec *bvec;
 	int iter_all;
 
-	iostat_update_and_unbind_ctx(bio, 1);
+	f2fs_iostat_complete(bio, 1);
 	sbi = bio->bi_private;
 
 	if (time_to_inject(sbi, FAULT_WRITE_IO)) {
@@ -467,7 +467,6 @@ static struct bio *__bio_alloc(struct f2fs_io_info *fio, int npages)
 		bio->bi_end_io = f2fs_write_end_io;
 		bio->bi_private = sbi;
 	}
-	iostat_alloc_and_bind_ctx(sbi, bio, NULL);
 
 	if (fio->io_wbc)
 		wbc_init_bio(fio->io_wbc, bio);
@@ -555,7 +554,7 @@ submit_io:
 	else
 		trace_f2fs_submit_write_bio(sbi->sb, type, bio);
 
-	iostat_update_submit_ctx(bio, type);
+	iostat_update_submit_ctx(sbi, bio, type);
 	submit_bio(bio);
 }
 
@@ -1081,7 +1080,6 @@ static struct bio *f2fs_grab_read_bio(struct inode *inode, block_t blkaddr,
 		ctx->fs_blkaddr = blkaddr;
 		bio->bi_private = ctx;
 	}
-	iostat_alloc_and_bind_ctx(sbi, bio, ctx);
 
 	return bio;
 }
@@ -2370,7 +2368,7 @@ submit_and_realloc:
 		if (bio_add_page(bio, page, blocksize, 0) < blocksize)
 			goto submit_and_realloc;
 
-		ctx = get_post_read_ctx(bio);
+		ctx = bio->bi_private;
 		ctx->enabled_steps |= STEP_DECOMPRESS;
 		refcount_inc(&dic->refcnt);
 

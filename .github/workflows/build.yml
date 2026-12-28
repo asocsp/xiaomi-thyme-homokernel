@@ -36,8 +36,13 @@ on:
         options:
           - 'false'
           - 'true'
+      publish_prerelease:
+        description: 额外创建 GitHub 预发布（默认仅保存 Actions 构建产物）
+        required: false
+        type: boolean
+        default: false
       bbg:
-        description: 启用防格机保护（Baseband Guard）
+        description: 保护本机基带 NV/EFS 与校准原始分区（Baseband Guard）
         required: true
         default: 'true'
         type: choice
@@ -64,8 +69,11 @@ jobs:
           test -x /usr/bin/curl
           test -x /usr/bin/tar
           mkdir -p "$HOME/toolchain"
+          # Use the official AOSP/LineageOS kernel prebuilt clang (the same
+          # toolchain official LineageOS sm8250 kernel builds use) instead of
+          # the ZyC fork, to rule out a compiler-codegen effect.
           curl -fL --retry 4 --retry-all-errors \
-            https://github.com/ZyCromerZ/Clang/releases/download/16.0.6-20260807-release/Clang-16.0.6-20260807.tar.gz \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android14-release/clang-r487747c.tar.gz \
             -o "$HOME/toolchain/clang.tar.gz"
           tar -xzf "$HOME/toolchain/clang.tar.gz" -C "$HOME/toolchain"
           echo "$HOME/toolchain/bin" >> "$GITHUB_PATH"
@@ -147,7 +155,17 @@ jobs:
           python3 -c "import os,sys,zipfile;root=sys.argv[1];out=sys.argv[2];z=zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED);[z.write(os.path.join(b,n),os.path.relpath(os.path.join(b,n),root)) for b,d,fs in os.walk(root) for n in sorted(fs)];z.close();print('wrote',out,os.path.getsize(out))" \
             "out_ak3_${os}" "${pkg}"
 
+      - name: 保存 AK3 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: thyme-ak3-${{ github.run_id }}
+          path: homokernel-thyme-*-ak3.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
       - name: 发布 AK3 刷机包
+        if: ${{ inputs.publish_prerelease }}
         run: |
           set -eu
           pkg="${AK3_PKG}"
@@ -157,6 +175,7 @@ jobs:
           title="thyme ${{ inputs.target_os }} ${AK3_FLAVOR} $(date -u +%Y%m%d-%H%M)"
 
           gh release create "$tag" "$pkg#${pkg}" \
+            --target "$GITHUB_SHA" \
             --title "$title" \
             --notes "thyme homokernel, target_os=${{ inputs.target_os }}, ksu=${{ inputs.ksu }}, susfs=${{ inputs.susfs }}, nomount=${{ inputs.nomount }}, bbg=${{ inputs.bbg }}, commit ${GITHUB_SHA::9}." \
             --prerelease

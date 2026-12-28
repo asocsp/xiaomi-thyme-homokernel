@@ -31,9 +31,11 @@
 #include <linux/sched/clock.h>
 #include <linux/cpumask.h>
 #include <uapi/linux/sched/types.h>
+#include <linux/input/qpnp-power-on.h>
 #ifdef CONFIG_QCOM_INITIAL_LOGBUF
 #include <linux/kallsyms.h>
 #include <linux/math64.h>
+extern void mtdoops_snapshot(void);
 #endif
 
 #define MODULE_NAME "msm_watchdog"
@@ -407,6 +409,20 @@ static void keep_alive_response(void *info)
 }
 
 /*
+ * Set, in a spare bit of the PMIC spare register, that the watchdog thread
+ * has entered the ipi ping for this pet.  It is cleared again once every cpu
+ * has answered, so a set bit after a reset means the machine died while a
+ * cpu was not answering the pet ping.
+ */
+static void mark_ping_in_progress(struct msm_watchdog_data *wdog_dd)
+{
+	if (!wdog_dd->do_ipi_ping)
+		return;
+
+	qpnp_pon_reset_marker_bits(QPNP_PON_RB_MARK_PING, QPNP_PON_RB_MARK_PING);
+}
+
+/*
  * If this function does not return, it implies one of the
  * other cpu's is not responsive.
  */
@@ -414,6 +430,7 @@ static void ping_other_cpus(struct msm_watchdog_data *wdog_dd)
 {
 	int cpu;
 
+	mark_ping_in_progress(wdog_dd);
 	cpumask_clear(&wdog_dd->alive_mask);
 	/* Make sure alive mask is cleared and set in order */
 	smp_mb();
@@ -424,6 +441,9 @@ static void ping_other_cpus(struct msm_watchdog_data *wdog_dd)
 						 wdog_dd, 1);
 		}
 	}
+	/* all cpus answered: the machine was healthy when we got here */
+	if (wdog_dd->do_ipi_ping)
+		qpnp_pon_reset_marker_bits(QPNP_PON_RB_MARK_PING, 0);
 }
 
 static void pet_task_wakeup(struct timer_list *t)
@@ -749,20 +769,67 @@ void msm_trigger_wdog_bite(void)
 static irqreturn_t wdog_bark_handler(int irq, void *dev_id)
 {
 	struct msm_watchdog_data *wdog_dd = (struct msm_watchdog_data *)dev_id;
-	unsigned long nanosec_rem;
-	unsigned long long t = sched_clock();
+	unsigned long long now = sched_clock();
+	unsigned long long last_pet = wdog_dd->last_pet;
+	unsigned long nanosec_rem, last_ns_rem;
+	unsigned long now_s, last_s;
+	u8 marker;
+	int cpu = smp_processor_id();
+	int stuck = 0;
+	int i;
 
-	nanosec_rem = do_div(t, 1000000000);
+	now_s = now;
+	nanosec_rem = do_div(now_s, 1000000000);
+	last_s = last_pet;
+	last_ns_rem = do_div(last_s, 1000000000);
+
+	/*
+	 * The pet thread waits for every online cpu to answer its ping before
+	 * it feeds the hardware, so a cpu that has a ping_start but no ping_end
+	 * is the one the pet thread is stuck on.  Put the marker and that cpu
+	 * into the PMIC spare register FIRST: the flash marker was proven to
+	 * survive a reset, while printk may be exactly what is wedged (a cpu
+	 * holding logbuf_lock freezes anybody else who prints).  A crash that
+	 * left no marker last time means the handler never got this far.
+	 */
+	for_each_cpu(i, cpu_online_mask) {
+		if (!stuck && wdog_dd->ping_start[i] && !wdog_dd->ping_end[i])
+			stuck = i + 1;
+	}
+
+	marker = QPNP_PON_RB_MARK_WATCHDOG |
+		 ((stuck & 0xf) << QPNP_PON_RB_MARK_CPU_SHIFT);
+	qpnp_pon_reset_marker_bits(QPNP_PON_RB_MARK_WATCHDOG |
+				   QPNP_PON_RB_MARK_CPU_MASK, marker);
+
 	dev_info(wdog_dd->dev, "Watchdog bark! Now = %lu.%06lu\n",
-			(unsigned long) t, nanosec_rem / 1000);
-
-	nanosec_rem = do_div(wdog_dd->last_pet, 1000000000);
+			now_s, nanosec_rem / 1000);
 	dev_info(wdog_dd->dev, "Watchdog last pet at %lu.%06lu\n",
-			(unsigned long) wdog_dd->last_pet, nanosec_rem / 1000);
+			last_s, last_ns_rem / 1000);
 	if (wdog_dd->do_ipi_ping)
 		dump_cpu_alive_mask(wdog_dd);
 
-	msm_trigger_wdog_bite();
+	/* KERN_EMERG reaches the console, and the console is kept in ramoops */
+	pr_emerg("msm_wdog: bark on cpu%d now=%lu.%06lu last_pet=%lu.%06lu\n",
+		 cpu, now_s, nanosec_rem / 1000, last_s, last_ns_rem / 1000);
+	for_each_cpu(i, cpu_online_mask)
+		pr_emerg("msm_wdog: cpu%d ping_start=%llu ping_end=%llu idle_pc=%d\n",
+			 i, wdog_dd->ping_start[i], wdog_dd->ping_end[i],
+			 cpu_idle_pc_state[i]);
+	pr_emerg("msm_wdog: stuck cpu=%d\n", stuck ? stuck - 1 : -1);
+
+	/* the ramoops console has no ECC; say the key line twice */
+	pr_emerg("msm_wdog: stuck cpu=%d (repeat)\n", stuck ? stuck - 1 : -1);
+
+	/*
+	 * Do not force the bite from here.  The hardware bite is already
+	 * armed and follows the bark (bark_time + 3 s), so the 10 s mdelay
+	 * loop below would only freeze the whole system while the mtdoops
+	 * snapshot workqueue tries to run.  The original bite still happens,
+	 * we just give the snapshot a chance to reach flash first.
+	 */
+	pr_emerg("msm_wdog: bark handled on cpu%d, leaving bite to hardware\n",
+		 smp_processor_id());
 	return IRQ_HANDLED;
 }
 

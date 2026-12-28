@@ -258,6 +258,17 @@ void pdphy_enable_irq(struct usb_pdphy *pdphy, bool enable)
 		return;
 	}
 
+	/*
+	 * ISOLATION TEST 13: go back to synchronous disable_irq() here.  The
+	 * earlier deadlock (a PHY irq thread blocked in
+	 * power_supply_set_property -> smb5 while handle_disconnect() waited
+	 * for it) was caused by that call being inside phy_sig_received(),
+	 * which is gone now.  With nosync, a PHY thread can still be alive
+	 * when pd_phy_open() later runs enable_irq() from usbpd_wq, and
+	 * enable_irq() waits for the threaded handler; if that handler is
+	 * waiting on smb5 the whole usbpd_wq stalls.  Sync here drains the
+	 * threads while we still have a clean context.
+	 */
 	disable_irq(pdphy->sig_tx_irq);
 	disable_irq(pdphy->sig_rx_irq);
 	if (pdphy->sig_rx_wake_enabled) {

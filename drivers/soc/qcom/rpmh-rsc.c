@@ -449,6 +449,8 @@ done_write:
 int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 {
 	int ret;
+	unsigned long retries = 0;
+	unsigned long stuck_repeat = 0;
 
 	if (!msg || !msg->cmds || !msg->num_cmds ||
 	    msg->num_cmds > MAX_RPMH_PAYLOAD) {
@@ -459,11 +461,38 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 	do {
 		ret = tcs_write(drv, msg);
 		if (ret == -EBUSY) {
-			pr_info_ratelimited("DRV:%s TCS Busy, retrying RPMH message send: addr=%#x\n",
-					    drv->name, msg->cmds[0].addr);
+			/*
+			 * The wait has no bound: the TCS slot frees on an
+			 * interrupt (tcs_tx_done).  After a thousand tries
+			 * say so with the caller, then every 1024 tries.
+			 */
+			if (retries >= 1024 && (retries & 0x3ff) == 0) {
+				pr_err("%s: TCS Busy for %lu retries addr=%#x "
+				       "comm=%s pid=%d\n",
+				       drv->name, retries, msg->cmds[0].addr,
+				       current->comm, current->pid);
+				stuck_repeat++;
+			}
+			if (retries == 256) {
+				pr_err("%s: TCS Busy 256 retries addr=%#x comm=%s pid=%d\n",
+				       drv->name, msg->cmds[0].addr,
+				       current->comm, current->pid);
+				dump_stack();
+			}
+			/* Ordinary transient contention needs no console traffic. */
+			if (!retries)
+				pr_debug("DRV:%s TCS busy: addr=%#x\n",
+					 drv->name, msg->cmds[0].addr);
 			udelay(10);
+			retries++;
 		}
 	} while (ret == -EBUSY);
+
+	if (retries >= 1024)
+		pr_err("%s: TCS Busy ended after %lu retries addr=%#x "
+		       "comm=%s pid=%d (stuck prints %lu)\n",
+		       drv->name, retries, msg->cmds[0].addr,
+		       current->comm, current->pid, stuck_repeat);
 
 	return ret;
 }

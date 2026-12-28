@@ -32,9 +32,12 @@
 #include <linux/interrupt.h>
 #include <linux/mtd/mtd.h>
 #include <linux/kmsg_dump.h>
+#include <linux/mutex.h>
+#include <linux/jiffies.h>
 
 /* Maximum MTD partition size */
-#define MTDOOPS_MAX_MTD_SIZE (8 * 1024 * 1024)
+/* Xiaomi's block2mtd pstore partition is 16 MiB; their driver allows it. */
+#define MTDOOPS_MAX_MTD_SIZE (16 * 1024 * 1024)
 
 #define MTDOOPS_KERNMSG_MAGIC 0x5d005d00
 #define MTDOOPS_HEADER_SIZE   8
@@ -53,6 +56,47 @@ static int dump_oops = 1;
 module_param(dump_oops, int, 0600);
 MODULE_PARM_DESC(dump_oops,
 		"set to 1 to dump oopses, 0 to only dump panics (default 1)");
+
+/*
+ * On-demand snapshot: the vendor kernel only writes to the oops partition on
+ * a panic, and on this device the ramoops DRAM region does not survive a
+ * reset (every zone reports 0 bytes on the next boot), so a PS_HOLD hard
+ * reset leaves nothing behind.  Let interesting events ask for a log
+ * snapshot to be stored in the oops partition instead.
+ *
+ * The reset lands 40 ms after the last USB event, much less than one write
+ * takes, so a single snapshot can miss the end: after a trigger keep taking
+ * snapshots every snapshot_ms for snapshot_window_ms.
+ */
+static atomic_t snapshot_wanted = ATOMIC_INIT(0);
+static DEFINE_MUTEX(snapshot_mutex);
+/* serialises the write side; separate from snapshot_mutex so a workqueue
+ * write cannot deadlock against a kmsg_dump() taken under snapshot_mutex */
+static DEFINE_MUTEX(mtdoops_write_mutex);
+static unsigned long snapshot_deadline;
+static void mtdoops_snapshot_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(snapshot_dwork, mtdoops_snapshot_work);
+
+static unsigned int snapshot_ms = 150;
+module_param(snapshot_ms, uint, 0644);
+MODULE_PARM_DESC(snapshot_ms, "delay between snapshots in a burst (default 150)");
+
+/*
+ * Quiet by default: the per-event bursts and the timer below write a 256 KiB
+ * record (plus a synchronous flush) into the middle of the USB plug/unplug
+ * timing and were a candidate amplifier of the PS_HOLD resets; the PMIC
+ * register dump at boot and the reset markers carry more per write.  The
+ * knobs are kept so a session can turn the snapshots back on from sysfs.
+ */
+static unsigned int snapshot_window_ms;
+module_param(snapshot_window_ms, uint, 0644);
+MODULE_PARM_DESC(snapshot_window_ms,
+		 "keep snapshotting for this long after a trigger (default 0)");
+
+static unsigned int snapshot_events;
+module_param(snapshot_events, uint, 0644);
+MODULE_PARM_DESC(snapshot_events,
+		 "take a snapshot on vbus/bind/usbpd/watchdog events (default 0)");
 
 static struct mtdoops_context {
 	struct kmsg_dumper dump;
@@ -213,10 +257,32 @@ static void mtdoops_write(struct mtdoops_context *cxt, int panic)
 	if (retlen != record_size || ret < 0)
 		printk(KERN_ERR "mtdoops: write failure at %ld (%td of %ld written), error %d\n",
 		       cxt->nextpage * record_size, retlen, record_size, ret);
+
 	mark_page_used(cxt, cxt->nextpage);
 	memset(cxt->oops_buf, 0xff, record_size);
 
 	mtdoops_inc_counter(cxt);
+}
+
+/*
+ * mtd0 is a block2mtd device: _block2mtd_write() only memsets the page
+ * cache page and marks it dirty.  Sync after the write, otherwise a record
+ * written in the last seconds before a PS_HOLD reset is still in RAM.
+ *
+ * mtd_sync() -> sync_blockdev() -> filemap_write_and_wait() sleeps, and
+ * kmsg_dump() calls the dumper inside rcu_read_lock(), so the sync has to
+ * happen outside the dump callback - from a workqueue with a sleepable
+ * context.  Writing there too keeps the ordering write-then-sync.
+ */
+static void mtdoops_write_and_sync(struct mtdoops_context *cxt)
+{
+	if (!cxt->mtd)
+		return;
+
+	mutex_lock(&mtdoops_write_mutex);
+	mtdoops_write(cxt, 0);
+	mtd_sync(cxt->mtd);
+	mutex_unlock(&mtdoops_write_mutex);
 }
 
 static void mtdoops_workfunc_write(struct work_struct *work)
@@ -224,7 +290,7 @@ static void mtdoops_workfunc_write(struct work_struct *work)
 	struct mtdoops_context *cxt =
 			container_of(work, struct mtdoops_context, work_write);
 
-	mtdoops_write(cxt, 0);
+	mtdoops_write_and_sync(cxt);
 }
 
 static void find_next_position(struct mtdoops_context *cxt)
@@ -286,21 +352,99 @@ static void mtdoops_do_dump(struct kmsg_dumper *dumper,
 	struct mtdoops_context *cxt = container_of(dumper,
 			struct mtdoops_context, dump);
 
-	/* Only dump oopses if dump_oops is set */
-	if (reason == KMSG_DUMP_OOPS && !dump_oops)
+	/* Only dump oopses if dump_oops is set, or if we asked for it */
+	if (reason == KMSG_DUMP_OOPS && !dump_oops &&
+	    !atomic_read(&snapshot_wanted))
 		return;
 
 	kmsg_dump_get_buffer(dumper, true, cxt->oops_buf + MTDOOPS_HEADER_SIZE,
 			     record_size - MTDOOPS_HEADER_SIZE, NULL);
 
 	if (reason != KMSG_DUMP_OOPS) {
-		/* Panics must be written immediately */
+		/* Panics must be written immediately (no sync: cannot sleep) */
 		mtdoops_write(cxt, 1);
 	} else {
-		/* For other cases, schedule work to write it "nicely" */
+		/*
+		 * Anything else - including our own snapshot - is written and
+		 * synced from the workqueue: kmsg_dump() holds rcu_read_lock()
+		 * and mtd_sync() sleeps.
+		 */
 		schedule_work(&cxt->work_write);
 	}
 }
+
+static void mtdoops_snapshot_work(struct work_struct *work)
+{
+	mutex_lock(&snapshot_mutex);
+	if (oops_cxt.mtd) {
+		atomic_set(&snapshot_wanted, 1);
+		kmsg_dump(KMSG_DUMP_OOPS);
+		atomic_set(&snapshot_wanted, 0);
+	}
+	if (oops_cxt.mtd && time_before(jiffies, snapshot_deadline))
+		schedule_delayed_work(&snapshot_dwork,
+				      msecs_to_jiffies(snapshot_ms));
+	mutex_unlock(&snapshot_mutex);
+}
+
+/**
+ * mtdoops_snapshot - store the current kernel log in the oops partition
+ *
+ * Safe from any context: the dump runs from a workqueue.  The burst it
+ * starts keeps refreshing the record while the USB event sequence that
+ * triggers it is still going on.
+ */
+void mtdoops_snapshot(void)
+{
+	if (!oops_cxt.mtd || !snapshot_events)
+		return;
+
+	pr_info("mtdoops: snapshot trigger\n");
+	snapshot_deadline = jiffies + msecs_to_jiffies(snapshot_window_ms);
+	schedule_delayed_work(&snapshot_dwork, 0);
+}
+EXPORT_SYMBOL_GPL(mtdoops_snapshot);
+
+/*
+ * Safety net: the event triggers evidently did not start a burst on long
+ * uptimes, so refresh the record on a plain timer as well.  A snapshot is
+ * 256 KiB of text, which is a few seconds of log.
+ */
+static unsigned int heartbeat_ms;
+module_param(heartbeat_ms, uint, 0644);
+MODULE_PARM_DESC(heartbeat_ms,
+		 "refresh the snapshot this often even without a trigger (0 = off)");
+
+static void mtdoops_heartbeat_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(heartbeat_dwork, mtdoops_heartbeat_work);
+
+static void mtdoops_heartbeat_work(struct work_struct *work)
+{
+	if (!heartbeat_ms)
+		return;
+
+	if (oops_cxt.mtd && mutex_trylock(&snapshot_mutex)) {
+		atomic_set(&snapshot_wanted, 1);
+		kmsg_dump(KMSG_DUMP_OOPS);
+		atomic_set(&snapshot_wanted, 0);
+		mutex_unlock(&snapshot_mutex);
+	}
+	schedule_delayed_work(&heartbeat_dwork,
+			      msecs_to_jiffies(heartbeat_ms));
+}
+
+/* echo 1 > /sys/module/mtdoops/parameters/snapshot_now to test by hand */
+static int snapshot_now;
+static int snapshot_now_set(const char *val, const struct kernel_param *kp)
+{
+	mtdoops_snapshot();
+	return 0;
+}
+static const struct kernel_param_ops snapshot_now_ops = {
+	.set = snapshot_now_set,
+	.get = param_get_int,
+};
+module_param_cb(snapshot_now, &snapshot_now_ops, &snapshot_now, 0644);
 
 static void mtdoops_notify_add(struct mtd_info *mtd)
 {
@@ -354,6 +498,9 @@ static void mtdoops_notify_add(struct mtd_info *mtd)
 	cxt->oops_pages = (int)mtd->size / record_size;
 	find_next_position(cxt);
 	printk(KERN_INFO "mtdoops: Attached to MTD device %d\n", mtd->index);
+	if (heartbeat_ms)
+		schedule_delayed_work(&heartbeat_dwork,
+				      msecs_to_jiffies(heartbeat_ms));
 }
 
 static void mtdoops_notify_remove(struct mtd_info *mtd)
@@ -366,6 +513,7 @@ static void mtdoops_notify_remove(struct mtd_info *mtd)
 	if (kmsg_dump_unregister(&cxt->dump) < 0)
 		printk(KERN_WARNING "mtdoops: could not unregister kmsg_dumper\n");
 
+	cancel_delayed_work_sync(&heartbeat_dwork);
 	cxt->mtd = NULL;
 	flush_work(&cxt->work_erase);
 	flush_work(&cxt->work_write);
@@ -395,6 +543,14 @@ static int __init mtdoops_init(void)
 		printk(KERN_ERR "mtdoops: record_size must be over 4096 bytes\n");
 		return -EINVAL;
 	}
+
+	/*
+	 * The cmdline asks for 2 MiB records.  That is far too slow to be
+	 * written between a USB event and the reset that follows it, and it
+	 * leaves only 8 slots.  256 KiB is written quickly and gives 64.
+	 */
+	if (record_size > 262144)
+		record_size = 262144;
 
 	/* Setup the MTD device to use */
 	cxt->mtd_index = -1;

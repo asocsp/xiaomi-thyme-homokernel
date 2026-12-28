@@ -3816,7 +3816,7 @@ static void fts_enter_pointer_event_handler(struct fts_ts_info *info,
 		tag, __func__, *event, touchId, x, y, z, touchType, area_size,
 		info->fod_overlap);
 	if (event[0] == 0x13)
-		MI_TOUCH_LOGI(1, "%s %s: Event 0x%02x - Press ID[%d]\n", tag,
+		MI_TOUCH_LOGD(1, "%s %s: Event 0x%02x - Press ID[%d]\n", tag,
 			      __func__, event[0], touchId);
 
 #ifndef CONFIG_TOUCHSCREEN_FOD
@@ -3935,7 +3935,7 @@ static void fts_leave_pointer_event_handler(struct fts_ts_info *info,
 			1, "%s %s:  FOD Up  release ID[%d], FOD status: %d\n",
 			tag, __func__, touchId, info->fod_status);
 	} else {
-		MI_TOUCH_LOGI(1, "%s %s:  Event 0x%02x - release ID[%d]\n", tag,
+		MI_TOUCH_LOGD(1, "%s %s:  Event 0x%02x - release ID[%d]\n", tag,
 			      __func__, event[0], touchId);
 	}
 
