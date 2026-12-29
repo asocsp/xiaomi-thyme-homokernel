@@ -330,6 +330,18 @@ static bool bb_ui_thread_matches(struct task_struct *p, struct task_struct *t)
 		return true;
 	if (!strcmp(c, "1.ui"))		/* launcher UI thread */
 		return true;
+	/*
+	 * HyperOS Launcher and WM Shell move the gesture transition onto
+	 * these runtime/render threads.  They are still part of the
+	 * launcher/systemui processes, but their comm no longer contains
+	 * Render or Anim.  Keep them in the same short boost window.
+	 */
+	if (strstr(c, "rt-launcher") || strstr(c, "window-rt") ||
+	    strstr(c, "recents-rt"))
+		return true;
+	/* Recents blur runs on passblur/rs_blur threads in SystemUI. */
+	if (strstr(c, "blur"))
+		return true;
 
 	return false;
 }
