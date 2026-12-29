@@ -395,7 +395,7 @@ if [ "${KSU_OK:-0}" = "1" ]; then
             cfg_set \
                 'CONFIG_KSU_SUSFS=y' \
                 'CONFIG_KSU_SUSFS_INLINE_HOOK=y' \
-                '# CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS is not set' \
+                'CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y' \
                 'CONFIG_KSU_SUSFS_SUS_PATH=y' \
                 'CONFIG_KSU_SUSFS_SUS_MOUNT=y' \
                 'CONFIG_KSU_SUSFS_SUS_KSTAT=y' \
@@ -418,7 +418,7 @@ if [ "${KSU_OK:-0}" = "1" ]; then
                 '# CONFIG_KSU_TRACEPOINT_HOOK is not set' \
                 '# CONFIG_KSU_MANUAL_HOOK is not set' \
                 'CONFIG_KSU_SUSFS=y' \
-                '# CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS is not set' \
+                'CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y' \
                 'CONFIG_KSU_SUSFS_SUS_PATH=y' \
                 'CONFIG_KSU_SUSFS_SUS_MOUNT=y' \
                 'CONFIG_KSU_SUSFS_SUS_KSTAT=y' \

@@ -848,6 +848,16 @@ static void __init param_sysfs_builtin(void)
 			name_len = dot - kp->name + 1;
 			strlcpy(modname, kp->name, name_len);
 		}
+#ifdef CONFIG_KSU
+		/*
+		 * KernelSU is built in, but its block_modules debug parameter
+		 * would create /sys/module/kernelsu/parameters/block_modules.
+		 * Keep command-line parameter parsing, but do not publish the
+		 * root implementation's sysfs directory to unprivileged tools.
+		 */
+		if (!strcmp(modname, "kernelsu") || !strcmp(modname, "ksu"))
+			continue;
+#endif
 		kernel_add_sysfs_param(modname, kp, name_len);
 	}
 }
