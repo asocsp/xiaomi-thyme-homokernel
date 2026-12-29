@@ -286,12 +286,17 @@ static void update_policy_online(void)
  * Match on the thread group leader's comm, not on the UID: uid 1000 also
  * owns system_server, surfaceflinger and dozens of vendor daemons, and
  * boosting all of those (~1500 threads) starves everything else.
+ *
+ * Heavy apps can keep their own render/native threads at nice -20 while a
+ * gesture is in progress.  The WM Shell animation workers were only at -10,
+ * so they lost CPU time to the app being dismissed.  Use the highest normal
+ * priority (-20) for the animation workers during the short input window.
  */
 #define BBG_UI_COMM_SYSTEMUI	"systemui"
 #define BBG_UI_COMM_LAUNCHER	"miui.home"
 /* SurfaceFlinger runs the composition of the same animation (40 threads). */
 #define BBG_UI_COMM_SURFACEFLINGER "surfaceflinger"
-#define BBG_UI_NICE		(-10)
+#define BBG_UI_NICE		(-20)
 #define BBG_UI_MAX_SAVED	512
 
 static struct {
