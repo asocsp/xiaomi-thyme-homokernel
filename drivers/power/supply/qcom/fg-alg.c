@@ -1430,7 +1430,24 @@ static void ttf_work(struct work_struct *work)
 		goto end_work;
 	}
 
-	rc =  ttf->get_ttf_param(ttf->data, TTF_MSOC, &msoc);
+	/*
+	 * Each resume runs this worker. On battery, time-to-empty uses the
+	 * current history only and samples capacity on demand. The charger
+	 * transition clears both histories before collecting paired samples.
+	 */
+	if (IS_ENABLED(CONFIG_MACH_XIAOMI_THYME) && !charge_done &&
+	    charge_status == POWER_SUPPLY_STATUS_DISCHARGING &&
+	    !READ_ONCE(ttf->input_present)) {
+		rc = ttf->get_ttf_param(ttf->data, TTF_IBAT, &ibatt_now);
+		if (rc < 0) {
+			pr_err("failed to get battery current, rc=%d\n", rc);
+			goto end_work;
+		}
+		ttf_circ_buf_add(&ttf->ibatt, ibatt_now);
+		goto reschedule;
+	}
+
+	rc = ttf->get_ttf_param(ttf->data, TTF_MSOC, &msoc);
 	if (rc < 0) {
 		pr_err("failed to get msoc, rc=%d\n", rc);
 		goto end_work;
@@ -1503,7 +1520,8 @@ static void ttf_work(struct work_struct *work)
 		}
 	}
 
-	/* recurse every 10 seconds */
+reschedule:
+	/* Preserve the sampling period and the wake vote release below. */
 	schedule_delayed_work(&ttf->ttf_work, msecs_to_jiffies(ttf->period_ms));
 end_work:
 	ttf->awake_voter(ttf->data, false);

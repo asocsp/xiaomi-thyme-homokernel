@@ -1619,7 +1619,8 @@ static int msm_lsm_ioctl_shared(struct snd_pcm_substream *substream,
 		break;
 	}
 
-	if (!rc)
+	/* A freezable event wait can restart on a normal suspend cycle. */
+	if (!rc || (rc == -ERESTARTSYS && cmd == SNDRV_LSM_GENERIC_DET_EVENT))
 		dev_dbg(rtd->dev, "%s: leave (%d)\n",
 			__func__, rc);
 	else
@@ -1801,9 +1802,9 @@ static int msm_lsm_ioctl_compat(struct snd_pcm_substream *substream,
 		user->payload_size = userarg32.payload_size;
 		err = msm_lsm_ioctl_shared(substream, cmd, user);
 		if (err) {
-			dev_err(rtd->dev,
-				"%s: msm_lsm_ioctl_shared() failed, err = %d",
-				__func__, err);
+			if (err != -ERESTARTSYS || cmd != SNDRV_LSM_GENERIC_DET_EVENT)
+				dev_err(rtd->dev, "%s: event wait failed, err = %d\n",
+					__func__, err);
 			kfree(user);
 			goto done;
 		}
@@ -2547,9 +2548,9 @@ free:
 		user->payload_size = userarg.payload_size;
 		err = msm_lsm_ioctl_shared(substream, cmd, user);
 		if (err) {
-			dev_err(rtd->dev,
-				"%s: msm_lsm_ioctl_shared() failed, err = %d",
-				__func__, err);
+			if (err != -ERESTARTSYS || cmd != SNDRV_LSM_GENERIC_DET_EVENT)
+				dev_err(rtd->dev, "%s: event wait failed, err = %d\n",
+					__func__, err);
 			kfree(user);
 			goto done;
 		}
