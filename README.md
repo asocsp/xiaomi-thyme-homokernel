@@ -18,7 +18,7 @@
 
 SukiSU 当前更新页：<https://git.nya.shirkneko.top:20003/shirkneko/SukiSU>（`builtin` 分支）；本仓库构建时自动跟随该分支。
 
-本地构建需使用 ZyC-Clang 16.0.6：
+本地构建使用与 Actions 相同的 [AOSP/LineageOS 预编译 Clang r487747c](https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/refs/heads/android14-release/clang-r487747c)（Clang 17.0.2）；将其解压到 `$HOME/toolchain` 后运行：
 
 ```bash
 KSU=sukisu SUSFS=1 bash build_kernel.sh thyme miui
@@ -48,6 +48,6 @@ KSU=sukisu SUSFS=1 BBG=0 bash build_kernel.sh thyme miui
 - [Baseband-guard](https://github.com/vc-teahouse/Baseband-guard)：防格机保护。
 - [Xiaomi-fix-battery-one-percent](https://github.com/liyafe1997/Xiaomi-fix-battery-one-percent)（liyafe1997）：电量显示修复参考。
 - [AnyKernel3](https://github.com/osm0sis/AnyKernel3)（osm0sis）：刷机包模板。
-- [ZyC-Clang](https://github.com/ZyCromerZ/Clang)（ZyCromerZ）：构建工具链。
+- [AOSP/LineageOS prebuilt Clang](https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/refs/heads/android14-release/clang-r487747c)：构建工具链（Clang r487747c）。
 
 本仓库以 GPL-2.0 发布，各子目录以其原有版权声明为准。

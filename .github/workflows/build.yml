@@ -70,8 +70,8 @@ jobs:
           test -x /usr/bin/tar
           mkdir -p "$HOME/toolchain"
           # Use the official AOSP/LineageOS kernel prebuilt clang (the same
-          # toolchain official LineageOS sm8250 kernel builds use) instead of
-          # the ZyC fork, to rule out a compiler-codegen effect.
+          # toolchain official LineageOS sm8250 kernel builds use) so the CI
+          # and locally documented toolchains stay identical.
           curl -fL --retry 4 --retry-all-errors \
             https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android14-release/clang-r487747c.tar.gz \
             -o "$HOME/toolchain/clang.tar.gz"
