@@ -306,6 +306,7 @@ static struct {
 	struct task_struct *task;
 	int saved;
 	bool low_latency_saved;
+	bool rt_boosted;
 } bb_ui_saved[BBG_UI_MAX_SAVED];
 static int bb_ui_nr;
 static unsigned long bb_ui_rescan;
@@ -353,6 +354,29 @@ static bool bb_ui_thread_matches(struct task_struct *p, struct task_struct *t)
 		return true;
 
 	return false;
+}
+
+/*
+ * Xiaomi's binder_prio module puts the WMShell binder thread at SCHED_FIFO
+ * priority 1 (wmshell.main).  Do the same for the short animation window
+ * for the threads that actually own the transition, while keeping the
+ * previous CFS policy so it can be restored.
+ */
+static bool bb_ui_rt_thread_matches(struct task_struct *t)
+{
+	const char *c = t->comm;
+
+	return !strcmp(c, "wmshell.main") ||
+	       !strcmp(c, "wmshell.anim") ||
+	       !strcmp(c, "1.ui") ||
+	       !strcmp(c, "1.raster") ||
+	       strstr(c, "RenderThread") ||
+	       strstr(c, "passBlur") ||
+	       strstr(c, "rs_blur") ||
+	       strstr(c, "rt-launcher") ||
+	       strstr(c, "window-rt") ||
+	       strstr(c, "recents-rt") ||
+	       strstr(c, "AnimThread");
 }
 
 /*
@@ -408,6 +432,7 @@ static void bb_ui_nice_boost(void)
 			bb_ui_saved[bb_ui_nr].task = t;
 			bb_ui_saved[bb_ui_nr].saved = nice;
 			bb_ui_saved[bb_ui_nr].low_latency_saved = t->low_latency;
+			bb_ui_saved[bb_ui_nr].rt_boosted = false;
 			t->low_latency = true;
 			bb_ui_nr++;
 		}
@@ -418,7 +443,15 @@ done:
 	/* Respect priority changes made by Android during the boost. */
 	for (i = first; i < bb_ui_nr; i++) {
 		t = bb_ui_saved[i].task;
-		if (!(t->flags & PF_EXITING) && task_nice(t) == bb_ui_saved[i].saved)
+		if (t->flags & PF_EXITING)
+			continue;
+		if (bb_ui_rt_thread_matches(t) && t->policy == SCHED_NORMAL) {
+			struct sched_param sp = { .sched_priority = 1 };
+
+			if (!sched_setscheduler_nocheck(t, SCHED_FIFO, &sp))
+				bb_ui_saved[i].rt_boosted = true;
+		}
+		if (task_nice(t) == bb_ui_saved[i].saved)
 			set_user_nice(t, BBG_UI_NICE);
 	}
 }
@@ -430,9 +463,17 @@ static void bb_ui_nice_restore(void)
 	for (i = 0; i < bb_ui_nr; i++) {
 		/* a thread that died meanwhile keeps the nice until it exits */
 		if (!(bb_ui_saved[i].task->flags & PF_EXITING)) {
-			if (task_nice(bb_ui_saved[i].task) == BBG_UI_NICE)
+			if (bb_ui_saved[i].rt_boosted) {
+				struct sched_param sp = { .sched_priority = 0 };
+
+				sched_setscheduler_nocheck(bb_ui_saved[i].task,
+							   SCHED_NORMAL, &sp);
 				set_user_nice(bb_ui_saved[i].task,
 					      bb_ui_saved[i].saved);
+			} else if (task_nice(bb_ui_saved[i].task) == BBG_UI_NICE) {
+				set_user_nice(bb_ui_saved[i].task,
+					      bb_ui_saved[i].saved);
+			}
 			if (!bb_ui_saved[i].low_latency_saved)
 				bb_ui_saved[i].task->low_latency = false;
 		}
