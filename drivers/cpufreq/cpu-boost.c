@@ -351,6 +351,31 @@ static bool bb_ui_thread_matches(struct task_struct *p, struct task_struct *t)
 	return false;
 }
 
+/*
+ * HyperOS 4's launcher is held paused while another app is foreground.
+ * The real resume is driven by WindowManager, but this experiment wakes
+ * the launcher task on the input boost to shorten any scheduling delay
+ * before its Flutter engine can emit the first gesture frame.
+ */
+static void bb_ui_resume_launcher(void)
+{
+	struct task_struct *p;
+	struct pid *pid;
+
+	rcu_read_lock();
+	for_each_process(p) {
+		if ((p->flags & PF_KTHREAD) || !strstr(p->comm, BBG_UI_COMM_LAUNCHER))
+			continue;
+		pid = get_task_pid(p, PIDTYPE_TGID);
+		if (pid) {
+			kill_pid_info(0, SEND_SIG_NOINFO, pid);
+			put_pid(pid);
+		}
+		break;
+	}
+	rcu_read_unlock();
+}
+
 static void bb_ui_nice_boost(void)
 {
 	struct task_struct *p, *t;
@@ -518,6 +543,8 @@ static void do_input_boost(struct work_struct *work)
 	if (changed)
 		update_policy_online();
 	set_input_sched_boost(type);
+	if (!wake)
+		bb_ui_resume_launcher();
 	if (!wake)
 		bb_ui_nice_boost();
 
