@@ -302,6 +302,7 @@ static void update_policy_online(void)
 static struct {
 	struct task_struct *task;
 	int saved;
+	bool low_latency_saved;
 } bb_ui_saved[BBG_UI_MAX_SAVED];
 static int bb_ui_nr;
 static unsigned long bb_ui_rescan;
@@ -395,8 +396,6 @@ static void bb_ui_nice_boost(void)
 			if ((t->flags & PF_EXITING) || !bb_ui_thread_matches(p, t))
 				continue;
 			nice = task_nice(t);
-			if (nice <= BBG_UI_NICE)
-				continue;
 			for (n = 0; n < first; n++)
 				if (bb_ui_saved[n].task == t)
 					break;
@@ -404,7 +403,10 @@ static void bb_ui_nice_boost(void)
 				continue;
 			get_task_struct(t);
 			bb_ui_saved[bb_ui_nr].task = t;
-			bb_ui_saved[bb_ui_nr++].saved = nice;
+			bb_ui_saved[bb_ui_nr].saved = nice;
+			bb_ui_saved[bb_ui_nr].low_latency_saved = t->low_latency;
+			t->low_latency = true;
+			bb_ui_nr++;
 		}
 	}
 done:
@@ -424,10 +426,13 @@ static void bb_ui_nice_restore(void)
 
 	for (i = 0; i < bb_ui_nr; i++) {
 		/* a thread that died meanwhile keeps the nice until it exits */
-		if (!(bb_ui_saved[i].task->flags & PF_EXITING) &&
-		    task_nice(bb_ui_saved[i].task) == BBG_UI_NICE)
-			set_user_nice(bb_ui_saved[i].task,
-				      bb_ui_saved[i].saved);
+		if (!(bb_ui_saved[i].task->flags & PF_EXITING)) {
+			if (task_nice(bb_ui_saved[i].task) == BBG_UI_NICE)
+				set_user_nice(bb_ui_saved[i].task,
+					      bb_ui_saved[i].saved);
+			if (!bb_ui_saved[i].low_latency_saved)
+				bb_ui_saved[i].task->low_latency = false;
+		}
 		put_task_struct(bb_ui_saved[i].task);
 	}
 	bb_ui_nr = 0;
