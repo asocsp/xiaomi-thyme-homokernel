@@ -317,7 +317,9 @@ static bool bb_ui_comm_matches(const struct task_struct *p)
 
 	return strstr(comm, BBG_UI_COMM_SYSTEMUI) ||
 	       strstr(comm, BBG_UI_COMM_LAUNCHER) ||
-	       strstr(comm, BBG_UI_COMM_SURFACEFLINGER);
+	       strstr(comm, BBG_UI_COMM_SURFACEFLINGER) ||
+	       strstr(comm, "system_server") ||
+	       strstr(comm, "composer");
 }
 
 /*
@@ -330,6 +332,19 @@ static bool bb_ui_thread_matches(struct task_struct *p, struct task_struct *t)
 {
 	const char *c = t->comm;
 
+	/* Only the transition workers in system_server, not all its threads. */
+	if (!strcmp(p->comm, "system_server"))
+		return strstr(c, "android.anim") ||
+		       strstr(c, "android.display") ||
+		       strstr(c, "InsetsAnimation") ||
+		       strstr(c, "AnimThread");
+	/* HWC composer threads are part of the same gesture pipeline. */
+	if (strstr(p->comm, "composer"))
+		return t == p || strstr(c, "HwBinder") ||
+		       strstr(c, "SDM_EventThread") ||
+		       strstr(c, "HWC_UeventThrea") ||
+		       strstr(c, "DPPS_THREAD") ||
+		       strstr(c, "LTM_THREAD");
 	if (t == p)			/* main thread */
 		return true;
 	if (strstr(c, "Render") || strstr(c, "Anim"))
@@ -376,7 +391,13 @@ static bool bb_ui_rt_thread_matches(struct task_struct *t)
 	       strstr(c, "rt-launcher") ||
 	       strstr(c, "window-rt") ||
 	       strstr(c, "recents-rt") ||
-	       strstr(c, "AnimThread");
+	       strstr(c, "AnimThread") ||
+	       strstr(c, "android.anim") ||
+	       strstr(c, "android.display") ||
+	       strstr(c, "InsetsAnimation") ||
+	       strstr(c, "HwBinder") ||
+	       strstr(c, "SDM_EventThread") ||
+	       strstr(c, "HWC_UeventThrea");
 }
 
 /*
