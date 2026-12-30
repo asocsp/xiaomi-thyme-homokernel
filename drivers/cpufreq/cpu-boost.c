@@ -19,6 +19,9 @@
 #include <linux/cred.h>
 #include <linux/uidgid.h>
 #include <linux/sched/signal.h>
+#if IS_ENABLED(CONFIG_QCOM_KGSL)
+extern void kgsl_gpu_input_boost(bool enable);
+#endif
 #if IS_BUILTIN(CONFIG_DRM)
 #include <drm/drm_notifier_mi.h>
 #endif
@@ -457,6 +460,9 @@ static void do_input_boost_rem(struct work_struct *work)
 	unsigned int i;
 
 	bb_ui_nice_restore();
+#if IS_ENABLED(CONFIG_QCOM_KGSL)
+	kgsl_gpu_input_boost(false);
+#endif
 	for_each_possible_cpu(i)
 		WRITE_ONCE(per_cpu(sync_info, i).input_boost_min, 0);
 	update_policy_online();
@@ -544,6 +550,10 @@ static void do_input_boost(struct work_struct *work)
 	if (changed)
 		update_policy_online();
 	set_input_sched_boost(type);
+#if IS_ENABLED(CONFIG_QCOM_KGSL)
+	if (!wake)
+		kgsl_gpu_input_boost(true);
+#endif
 	if (!wake)
 		bb_ui_resume_launcher();
 	if (!wake)

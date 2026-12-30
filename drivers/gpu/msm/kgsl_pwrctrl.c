@@ -904,6 +904,34 @@ static ssize_t min_pwrlevel_show(struct device *dev,
 	return scnprintf(buf, PAGE_SIZE, "%u\n", pwr->min_pwrlevel);
 }
 
+static int gpu_input_boost_saved = -1;
+
+/*
+ * Temporary input-boost floor for the GPU.  The normal KGSL minimum is
+ * restored when the input window ends; thermal and devfreq limits still
+ * apply through kgsl_pwrctrl_min_pwrlevel_set().
+ */
+void kgsl_gpu_input_boost(bool enable)
+{
+	struct kgsl_device *device = kgsl_get_device(KGSL_DEVICE_3D0);
+	struct kgsl_pwrctrl *pwr;
+
+	if (!device)
+		return;
+	pwr = &device->pwrctrl;
+
+	if (enable) {
+		if (gpu_input_boost_saved < 0) {
+			gpu_input_boost_saved = pwr->min_pwrlevel;
+			kgsl_pwrctrl_min_pwrlevel_set(device, 0);
+		}
+	} else if (gpu_input_boost_saved >= 0) {
+		kgsl_pwrctrl_min_pwrlevel_set(device, gpu_input_boost_saved);
+		gpu_input_boost_saved = -1;
+	}
+}
+EXPORT_SYMBOL_GPL(kgsl_gpu_input_boost);
+
 static ssize_t num_pwrlevels_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
