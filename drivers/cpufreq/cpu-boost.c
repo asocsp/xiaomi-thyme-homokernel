@@ -155,7 +155,11 @@ static struct work_struct powerkey_boost_work;
 static DEFINE_SPINLOCK(input_lock);
 static bool panel_blank;
 static u64 last_input_time;
+static int bottom_touch_y = -1;
+static int bottom_touch_max = 0;
 #define MIN_INPUT_INTERVAL (150 * USEC_PER_MSEC)
+/* Bottom navigation gesture strip: 88% of the touchscreen Y range. */
+#define BOTTOM_TOUCH_Y_PCT 88
 
 static ssize_t store_input_boost_freq(struct kobject *kobj,
 				      struct kobj_attribute *attr,
@@ -479,7 +483,8 @@ static void do_input_boost_rem(struct work_struct *work)
  * cluster was left at 0.
  */
 static unsigned int input_boost_cluster_floor(unsigned int cpu,
-					      const unsigned int *freqs)
+					      const unsigned int *freqs,
+					      bool bottom)
 {
 	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(cpu);
 	unsigned int best = 0;
@@ -487,6 +492,9 @@ static unsigned int input_boost_cluster_floor(unsigned int cpu,
 
 	if (!policy)
 		return 0;
+
+	if (bottom)
+		return policy->cpuinfo.max_freq;
 
 	for_each_cpu(i, policy->cpus)
 		best = max(best, freqs[i]);
@@ -505,6 +513,7 @@ static void do_input_boost(struct work_struct *work)
 {
 	bool wake = work == &powerkey_boost_work;
 	bool changed = false;
+	bool bottom = false;
 	unsigned int i, boost_ms, type, freqs[NR_CPUS];
 
 	if (!wake && READ_ONCE(panel_blank))
@@ -522,12 +531,16 @@ static void do_input_boost(struct work_struct *work)
 		type = READ_ONCE(sched_boost_on_input);
 		for_each_possible_cpu(i)
 			freqs[i] = READ_ONCE(per_cpu(sync_info, i).input_boost_freq);
+		bottom = READ_ONCE(bottom_touch_y) >= 0 &&
+			 READ_ONCE(bottom_touch_max) > 0 &&
+			 READ_ONCE(bottom_touch_y) * 100 >=
+			 READ_ONCE(bottom_touch_max) * BOTTOM_TOUCH_Y_PCT;
 	}
 
 	/* A renewal with unchanged floors only needs to extend the timer. */
 	get_online_cpus();
 	for_each_possible_cpu(i) {
-		unsigned int floor = input_boost_cluster_floor(i, freqs);
+		unsigned int floor = input_boost_cluster_floor(i, freqs, bottom);
 		struct cpu_sync *info = &per_cpu(sync_info, i);
 
 		if (READ_ONCE(info->input_boost_min) == floor)
@@ -593,11 +606,17 @@ static struct notifier_block boost_panel_nb = {
 static void cpuboost_input_event(struct input_handle *handle,
 		unsigned int type, unsigned int code, int value)
 {
+	struct input_dev *dev = handle->dev;
 	unsigned long flags;
 	u64 now;
 
 	if (!READ_ONCE(input_boost_enabled))
 		return;
+	if (type == EV_ABS && (code == ABS_MT_POSITION_Y || code == ABS_Y)) {
+		WRITE_ONCE(bottom_touch_y, value);
+		WRITE_ONCE(bottom_touch_max,
+			   input_abs_get_max(dev, code));
+	}
 	/* Key-capable devices also report sync, switch and status events. */
 	if (type == EV_KEY) {
 		if (value != 1)
