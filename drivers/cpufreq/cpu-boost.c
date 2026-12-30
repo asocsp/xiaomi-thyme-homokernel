@@ -360,17 +360,13 @@ static bool bb_ui_thread_matches(struct task_struct *p, struct task_struct *t)
 static void bb_ui_resume_launcher(void)
 {
 	struct task_struct *p;
-	struct pid *pid;
 
 	rcu_read_lock();
 	for_each_process(p) {
 		if ((p->flags & PF_KTHREAD) || !strstr(p->comm, BBG_UI_COMM_LAUNCHER))
 			continue;
-		pid = get_task_pid(p, PIDTYPE_TGID);
-		if (pid) {
-			kill_pid_info(0, SEND_SIG_NOINFO, pid);
-			put_pid(pid);
-		}
+		/* The launcher's main thread handles ResumeActivityItem. */
+		wake_up_process(p);
 		break;
 	}
 	rcu_read_unlock();
