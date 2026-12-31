@@ -227,6 +227,23 @@ if start >= 0:
         open(p, 'w', encoding='utf-8').write(s)
         print('[*] input safe-mode handler patched for 4.19')
 PYINP
+        # SukiSU's ksu_is_safe_mode() returns false on the first post-boot
+        # query but leaves already_checked clear.  A later volume-key count
+        # can then set safe_mode_flag and the manager reports a false Safe
+        # mode.  Latch the early-boot decision so it cannot flip later.
+        python3 - KernelSU/kernel/runtime/ksud.c KernelSU/kernel/runtime/ksud_integration.c <<'PYSAFE'
+import sys
+for p in sys.argv[1:]:
+    s = open(p, encoding='utf-8').read()
+    old = "static bool already_checked = false;\n\tif (already_checked)\n\t\treturn true;\n"
+    new = "static bool already_checked = false;\n\tstatic bool decided = false;\n\n\tif (already_checked)\n\t\treturn true;\n\tif (decided)\n\t\treturn false;\n\tdecided = true;\n"
+    if old in s:
+        s = s.replace(old, new, 1)
+        open(p, 'w', encoding='utf-8').write(s)
+        print('[*] safe-mode decision latched in', p)
+    else:
+        print('[!] safe-mode pattern not found in', p)
+PYSAFE
         ;;
     bakasu)
         if ! clone_ref_repo "${BAKASU_REPO}" "${BAKASU_REF}" KernelSU; then
